@@ -40,3 +40,10 @@ export async function gitStage(paths: string[], commitMessage?: string, cwd?: st
     throw external(`failed to run git: ${causeOf(err)}`);
   }
 }
+
+// A shallow clone of one tag, for fetching the source a manifest names; the error is git's own message.
+export async function gitClone(url: string, tag: string, dir: string): Promise<void> {
+  await execFileAsync("git", ["clone", "--quiet", "--depth", "1", "--branch", tag, url, dir]).catch((err: { stderr?: string; message: string }) => {
+    throw new Error((err.stderr ?? err.message).trim().split("\n").pop() ?? "git clone failed");
+  });
+}

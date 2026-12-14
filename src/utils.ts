@@ -3,7 +3,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import type { WebcatError } from "@freedomofpress/webcat/webcat/interfaces/errors";
 
 // Error contract
-// - exit 1: the command ran and the answer is negative (verification failed); set via process.exitCode
+// - exit 1: the command ran and the answer is negative (verification failed); set via process.exitCode, or throw failed(...) mid-walk
 // - exit 2: invalid input, fix the command line or the file  -> throw invalid(...)
 // - exit 3: an external service, tool or the environment failed -> throw external(...)
 // Message shape, always lowercase except proper nouns (Sigsum, Sigstore, OIDC, TUF, CAS, URL, OID, SAN, JSON):
@@ -12,10 +12,11 @@ import type { WebcatError } from "@freedomofpress/webcat/webcat/interfaces/error
 //   "<role> file not found: <path>"     missing file
 //   "failed to <do>: <cause>"           external failure
 export class CliError extends Error {
-  constructor(message: string, readonly exitCode: 2 | 3) {
+  constructor(message: string, readonly exitCode: 1 | 2 | 3) {
     super(message);
   }
 }
+export const failed = (message: string): CliError => new CliError(message, 1);
 export const invalid = (message: string): CliError => new CliError(message, 2);
 export const external = (message: string): CliError => new CliError(message, 3);
 export const causeOf = (err: unknown): string =>

@@ -4,7 +4,7 @@ import { WebcatError, WebcatErrorCode } from "@freedomofpress/webcat/webcat/inte
 import { validateCSP } from "@freedomofpress/webcat/webcat/validators";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { type Enrollment, EnrollmentTypes, buildEnrollmentObject, canonicalizeEnrollment, loadEnrollment } from "./enrollment.js";
 import {
@@ -22,6 +22,8 @@ import { fetchSiteCsp, formatCspReport, hintCsp } from "./csp.js";
 import { gitDirtyFiles, gitRoot, gitStage, gitTagAtHead, gitTagExists } from "./git.js";
 import { WELL_KNOWN_DIR, checkHistory, enrollmentFileName, publishBundle, writeOnce } from "./history.js";
 import { checkSite } from "./site.js";
+import { DEFAULT_AUDIT_API, type DirectReport, type DirectState, audit, auditDirect, directIsBroken, formatAudit, formatDirect, loadDirectState, monitorLogNames, signedDigests } from "./audit.js";
+import { fetchProvenance, formatProvenance, provenanceIsBroken } from "./provenance.js";
 import {
   DEFAULT_CHAIN_API,
   DEFAULT_LIST_ENDPOINT,
@@ -63,6 +65,7 @@ import {
   hashPolicyBytes,
   invalid,
   log,
+  parseInteger,
   readJson,
   readText,
   sha256,
@@ -740,6 +743,59 @@ program
     process.stdout.write(`${problems.length} problem${problems.length > 1 ? "s" : ""} in ${options.dir}:\n`);
     problems.forEach((p) => process.stdout.write(`  - ${p}\n`));
     process.exitCode = 1;
+  });
+
+// ---------------------------------------------------------------------------
+// audit
+
+const DEFAULT_AUDIT_STATE = path.join(process.env.XDG_CACHE_HOME ?? path.join(homedir(), ".cache"), "webcat", "audit");
+
+program
+  .command("audit")
+  .description(
+    "Everything the transparency logs hold for a site's signers, for the enrollment it serves now: every Rekor entry satisfying a Sigstore enrollment's claims, or every Sigsum leaf by its signer keys, from the webcat log auditor. " +
+      "With --direct the Rekor v2 shards and Sigsum logs are also read and verified here and compared with the auditor (Rekor v1 stays auditor-only). " +
+      "Earlier enrollments: TODO, waiting on the chain history endpoint",
+  )
+  .argument("<domain>", "Domain whose served enrollment to audit")
+  .option("--api <url>", "Log auditor API", DEFAULT_AUDIT_API)
+  .option("--limit <n>", "Maximum entries per signer or claim set to fetch from the auditor", "500")
+  .option("--direct", "Walk the Rekor v2 shards and Sigsum logs in the enrollment, verify them against their signed heads, compare with the auditor")
+  .option("--state <dir>", "Where --direct keeps its progress; a rerun continues the walk", DEFAULT_AUDIT_STATE)
+  .option("--max-bundles <n>", "Stop the Rekor v2 walk after this many new bundles of 256 entries this run (for cron-sized batches)")
+  .option("--fetch <dir>", "Audit each logged signature (spec auditing.md): recover its manifest from the site's history, download the release archive the manifest declares and check every path against it, clone the source at the tag")
+  .option("--json", "Print the reports as JSON")
+  .action(async (domain: string, options) => {
+    const served = await fetchServedEnrollment(domain);
+    if (!served) {
+      throw external(`${bareDomain(domain)} serves no enrollment`);
+    }
+    const report = await audit(options.api, served.enrollment, parseInteger(options.limit, "--limit"));
+    const monitorLogs = options.direct || options.fetch ? await monitorLogNames(options.api) : {};
+    let direct: DirectReport | undefined;
+    let state: DirectState | undefined;
+    if (options.direct) {
+      const stateFile = path.join(options.state, `${bareDomain(domain)}.json`);
+      state = await loadDirectState(stateFile, served.hash);
+      const maxBundles = options.maxBundles === undefined ? undefined : parseInteger(options.maxBundles, "--max-bundles");
+      direct = await auditDirect(served.enrollment, state, { stateFile, maxBundles, monitor: report, monitorLogs });
+    }
+    const fetched = [];
+    if (options.fetch) {
+      for (const [digest, entries] of await signedDigests(served.enrollment, report, monitorLogs, state)) {
+        fetched.push({ ...(await fetchProvenance(bareDomain(domain), served.enrollment, digest, options.fetch)), entries });
+      }
+    }
+    if (options.json) {
+      process.stdout.write(JSON.stringify({ scope: "served enrollment", enrollment: served.hash, ...report, direct, fetched: options.fetch ? fetched : undefined }, null, 2) + "\n");
+    } else {
+      process.stdout.write(`Domain:  ${bareDomain(domain)}  (enrollment ${served.hash.slice(0, 16)}…, ${served.enrollment.type})\n`);
+      process.stdout.write("Scope:   the enrollment served now; earlier enrollments: TODO, waiting on the chain history endpoint\n");
+      process.stdout.write(formatAudit(report));
+      if (direct) process.stdout.write(formatDirect(direct));
+      if (options.fetch) process.stdout.write(formatProvenance(fetched, options.fetch));
+    }
+    if ((direct && directIsBroken(direct)) || provenanceIsBroken(fetched)) process.exitCode = 1;
   });
 
 // Exit codes: 0 ok, 1 negative verification result, 2 invalid input or usage, 3 external failure (see utils.ts).
