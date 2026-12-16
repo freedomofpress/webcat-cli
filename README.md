@@ -422,13 +422,33 @@ Errors are printed to stderr as `Error: <message>`. Messages name the CLI flag (
 
 ## Bundle helpers
 
-Use `bundle create` to combine an enrollment and a manifest (with signatures) into a WEBCAT bundle that can be distributed to verifiers:
+`bundle create` publishes a signed manifest into `.well-known/webcat/` (`--well-known` for another directory): `bundle.json`, the
+hash-named manifest file, each fallback under `hashes/`, and the previous bundle as
+`bundle-prev.json` when the enrollment changed. With `-o` it only writes the bundle:
 
 ```sh
-webcat bundle create -e examples/enrollment.json -m examples/manifest.json > bundle.json
+webcat bundle create -e examples/enrollment.json -m examples/manifest.json -o bundle.json
 ```
 
-The resulting `bundle.json` matches the fixture located in `examples/bundle.json`.
+### History
+
+`.well-known/webcat/` is the site's append-only history and the directory auditors read
+([spec, server.md section 1](https://github.com/freedomofpress/webcat-spec)). The CLI writes
+into it and never rewrites a hash-named file:
+
+| File | Written by |
+|------|-----------|
+| `enrollment.json`, `enrollment.<hash>.json` | `init`, `enrollment create -o` |
+| `bundle.json`, `manifest.sigsum.<checksum>.json` or `manifest.sigstore.<hash>.json` | `bundle create` |
+| `bundle-prev.json` | `bundle create`, when the enrollment changed since the previous bundle; keep serving it until the chain has promoted the new enrollment and clients have caught up |
+| `hashes/<hash>` | `bundle create`, one per `fallback_hashes` entry, copied from the built site (`-d`) |
+
+`history check` verifies that every hash-named file hashes to its name, that the current pointers
+match them, and that every fallback the manifest lists is under `hashes/`; exit 1 otherwise:
+
+```sh
+webcat history check
+```
 
 ## End-to-end example (based on `demo.sh`)
 
@@ -512,7 +532,7 @@ or a JSON equivalent) matching the schema below:
 | `app` | string | Deprecated and ignored: manifests no longer carry it. |
 | `default_csp` | string | Base Content-Security-Policy applied to all assets. |
 | `default_index` | string | Optional, `index.html`. The file a directory path stands for: `/docs/` gets the hash of `/docs/index.html`. |
-| `fallbacks` | string[] | Optional, `["/<default_index>"]`. Pages the extension also accepts at any path on a navigation: a SPA shell, a 404 page. Each is published at `/.well-known/webcat/hashes/<hash>` by `manifest generate`, and `site check` warns when one is not served there. `default_fallback` (one path) is the pre-3.2.0 spelling and still accepted. |
+| `fallbacks` | string[] | Optional, `["/<default_index>"]`. Pages the extension also accepts at any path on a navigation: a SPA shell, a 404 page. Each is published at `/.well-known/webcat/hashes/<hash>` by `bundle create -d <built site>`, and `site check` warns when one is not served there. `default_fallback` (one path) is the pre-3.2.0 spelling and still accepted. |
 | `wasm` | string[] | Optional list of base64url SHA-256 digests for inline WebAssembly modules. `.wasm` files are added automatically during generation. |
 | `extra_csp` | Record<string, string> | Optional per-path CSP overrides; keys must start with `/`. | `{}` or `{ "/app": "default-src 'none'" }` |
 

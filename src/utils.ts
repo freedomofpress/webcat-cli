@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
 import type { WebcatError } from "@freedomofpress/webcat/webcat/interfaces/errors";
 
 // Error contract
@@ -95,6 +96,7 @@ export async function readJson(filePath: string, label: string): Promise<any> {
 // Artifacts go to --output or stdout; diagnostics go to stderr so stdout stays pipeable JSON.
 export async function writeOutput(filePath: string | undefined, contents: string): Promise<void> {
   if (filePath) {
+    await mkdir(path.dirname(filePath), { recursive: true }); // -o .well-known/webcat/enrollment.json on a fresh checkout
     await writeFile(filePath, contents);
   } else {
     process.stdout.write(contents + "\n");

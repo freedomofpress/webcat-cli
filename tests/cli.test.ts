@@ -700,6 +700,58 @@ describe("schema 1 migrations", () => {
   });
 });
 
+describe("history", () => {
+  it("writes hash-named files once, rotates bundle-prev on enrollment change, and flags edited or missing files", async () => {
+    const { checkHistory, enrollmentFileName, manifestFileName, publishBundle, publishEnrollment, writeOnce } = await import("../src/history");
+    const repo = await mkdtemp(path.join(tmpdir(), "webcat-history-"));
+    const dir = path.join(repo, ".well-known/webcat");
+    const bundle = JSON.parse(await readFile("examples/bundle.json", "utf8"));
+    const enrollment = parseEnrollmentObject(bundle.enrollment, { legacy: true });
+    const document = { manifest: bundle.manifest, signatures: bundle.signatures };
+    await publishEnrollment(dir, enrollment);
+    const written = await publishBundle(dir, enrollment, document);
+    expect(written.map((f) => path.basename(f)).sort()).toEqual([manifestFileName(enrollment, document), "bundle.json"].sort());
+    expect(await checkHistory(dir)).toEqual([]);
+    // A schema 1 manifest lists its fallback by hash; the document is copied from the site into hashes/<hash>.
+    const site = await mkdtemp(path.join(tmpdir(), "webcat-site-"));
+    await writeFile(path.join(site, "404.html"), "<h1>not found</h1>");
+    const fallbackHash = toBase64Url(createHash("sha256").update("<h1>not found</h1>").digest());
+    const { app: _app, default_index: _index, default_fallback: _fallback, ...rest } = bundle.manifest;
+    const versioned = { manifest: { ...rest, manifest_schema: 1, version: "1.0.0", fallback_hashes: [fallbackHash] }, signatures: bundle.signatures };
+    await expect(publishBundle(dir, enrollment, versioned)).resolves.not.toContain(expect.stringContaining("hashes/"));
+    expect(await checkHistory(dir)).toEqual([expect.stringContaining(`lists fallback ${fallbackHash} but hashes/${fallbackHash} is missing`)]);
+    const withFallback = await publishBundle(dir, enrollment, versioned, site);
+    expect(withFallback.map((f) => path.relative(dir, f))).toContain(path.join("hashes", fallbackHash));
+    expect(await checkHistory(dir)).toEqual([]);
+    await writeFile(path.join(dir, "hashes", fallbackHash), "tampered");
+    expect(await checkHistory(dir)).toEqual([expect.stringMatching(/^hashes\/.*: content hashes to .* not to its name$/)]);
+    await rm(path.join(dir, "hashes"), { recursive: true, force: true });
+    await publishBundle(dir, enrollment, document);
+    expect(await writeOnce(dir, enrollmentFileName(enrollment), "different\n").catch((e) => e.message)).toContain("must not change");
+    // A new enrollment: the old bundle becomes bundle-prev.json; the old hash files stay.
+    const changed = { ...enrollment, max_age: enrollment.max_age - 1 };
+    await publishEnrollment(dir, changed);
+    const written2 = await publishBundle(dir, changed, document);
+    expect(written2.map((f) => path.basename(f))).toContain("bundle-prev.json");
+    expect(await checkHistory(dir)).toEqual([]);
+    // A record whose CSP the current extension would reject is still history: parsed as a record, refused as new work.
+    const framed = { manifest: { ...document.manifest, default_csp: "default-src 'none'; script-src 'self'; frame-src https://other.example" }, signatures: document.signatures };
+    const { parseManifestDocumentObject } = await import("../src/manifest");
+    expect(() => parseManifestDocumentObject(framed)).toThrow(/sandbox/);
+    expect(() => parseManifestDocumentObject(framed, { policy: false })).not.toThrow();
+    const old = path.join(repo, "old");
+    await publishBundle(old, enrollment, framed);
+    expect(await checkHistory(old)).toEqual([]);
+    // An edited hash-named file no longer hashes to its name; a deleted one leaves a pointer with nothing behind it.
+    await writeFile(path.join(dir, enrollmentFileName(enrollment)), JSON.stringify({ ...enrollment, max_age: 5 }));
+    await rm(path.join(dir, manifestFileName(enrollment, document)));
+    const problems = await checkHistory(dir);
+    expect(problems.join("\n")).toMatch(/content hashes to .* not to its name/);
+    expect(problems.join("\n")).toMatch(/bundle-prev\.json: its manifest has no manifest\./);
+    await rm(repo, { recursive: true, force: true });
+  });
+});
+
 describe("enrollment chain client", () => {
   it("solves proof of work challenges", () => {
     const challenge = "ca8dc16136a1df96d1c258bafbb23b096f7e1c28d22da0237dccd05d3c739f0e";
