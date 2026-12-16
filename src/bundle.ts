@@ -19,7 +19,7 @@ export function parseBundleObject(parsed: unknown, subject = "bundle"): BundleDo
     }),
   );
   return {
-    enrollment: parseEnrollmentObject(bundle.enrollment),
+    enrollment: parseEnrollmentObject(bundle.enrollment, { legacy: true }),
     manifest: parseManifestDocumentObject({ manifest: bundle.manifest, signatures: bundle.signatures }),
   };
 }

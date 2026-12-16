@@ -28,7 +28,7 @@ EOF
 
 cat > webcat.config.json <<EOF
 {
-  "app": "https://github.com/element-hq/element-web",
+  "source": "https://github.com/element-hq/element-web",
   "version": "1.12.3",
   "default_csp": "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; img-src * blob: data:; connect-src * blob:; font-src 'self' data: ; media-src * blob: data:; child-src blob: data:; worker-src 'self'; frame-src blob: data:; form-action 'self'; manifest-src 'self'; frame-ancestors 'self'",
   "default_index": "index.html",
