@@ -20,7 +20,6 @@ import {
   hexToBase64Url,
   parseInteger,
   toBase64Url,
-  validateCasUrl,
   validateMaxAge,
 } from "../src/utils";
 
@@ -72,12 +71,6 @@ describe("integer and range validation", () => {
     expect(() => validateMaxAge(60 * 60 * 24 * 30, "max_age")).not.toThrow();
   });
 
-  it("validates CAS URLs", () => {
-    expect(() => validateCasUrl("notaurl", "cas_url")).toThrow("cas_url must be a valid URL");
-    expect(() => validateCasUrl("http://example.com", "cas_url")).toThrow("cas_url must use https://");
-    expect(() => validateCasUrl("https://", "cas_url")).toThrow("cas_url must be a valid URL");
-    expect(() => validateCasUrl("https://example.com", "cas_url")).not.toThrow();
-  });
 });
 
 const real = await sigsumEnrollmentFromPolicy(SIGSUM_TEST_POLICY); // a genuine compiled policy plus its logs map
@@ -93,8 +86,7 @@ describe("enrollment helpers", () => {
       signers: [baseSigner],
       threshold: 1,
       maxAge: 1_000_000,
-      casUrl: "https://example.com",
-      logs: real.logs,
+            logs: real.logs,
     });
 
     expect(enrollment.type).toBe("sigsum");
@@ -114,8 +106,7 @@ describe("enrollment helpers", () => {
         signers: [],
         threshold: 1,
         maxAge: 1_000_000,
-        casUrl: "https://example.com",
-        logs: real.logs,
+                logs: real.logs,
       }),
     ).rejects.toThrow("enrollment: ERR_WEBCAT_ENROLLMENT_SIGNERS_EMPTY");
 
@@ -126,8 +117,7 @@ describe("enrollment helpers", () => {
         signers: [baseSigner, baseSigner],
         threshold: 1,
         maxAge: 1_000_000,
-        casUrl: "https://example.com",
-        logs: real.logs,
+                logs: real.logs,
       }),
     ).rejects.toThrow("enrollment.signers must not contain duplicates");
 
@@ -138,8 +128,7 @@ describe("enrollment helpers", () => {
         signers: [baseSigner, secondSigner],
         threshold: 3,
         maxAge: 1_000_000,
-        casUrl: "https://example.com",
-        logs: real.logs,
+                logs: real.logs,
       }),
     ).rejects.toThrow("enrollment: ERR_WEBCAT_ENROLLMENT_THRESHOLD_IMPOSSIBLE");
 
@@ -150,22 +139,9 @@ describe("enrollment helpers", () => {
         signers: [baseSigner],
         threshold: 0,
         maxAge: 1_000_000,
-        casUrl: "https://example.com",
-        logs: real.logs,
+                logs: real.logs,
       }),
     ).rejects.toThrow("enrollment: ERR_WEBCAT_ENROLLMENT_THRESHOLD_MALFORMED");
-
-    await expect(
-      buildEnrollmentObject({
-        type: "sigsum",
-        policy: real.policy,
-        signers: [baseSigner],
-        threshold: 1,
-        maxAge: 60 * 60 * 24 * 8,
-        casUrl: "http://example.com",
-        logs: real.logs,
-      }),
-    ).rejects.toThrow("enrollment.cas_url must use https://");
   });
 
   it("builds sigstore enrollment objects", async () => {
@@ -202,7 +178,6 @@ describe("enrollment helpers", () => {
         signers: [hexToBase64Url(baseSigner)],
         threshold: 1,
         max_age: 1_000_000,
-        cas_url: "https://example.com",
         logs: real.logs,
       }),
     );
@@ -228,7 +203,6 @@ describe("enrollment helpers", () => {
         signers: ["x"],
         threshold: 1,
         max_age: 1,
-        cas_url: "https://example.com",
         logs: real.logs,
       }),
     ).toThrow("enrollment: ERR_WEBCAT_ENROLLMENT_POLICY_LENGTH");
@@ -240,7 +214,6 @@ describe("enrollment helpers", () => {
         signers: [hexToBase64Url(baseSigner), hexToBase64Url(baseSigner)],
         threshold: 1,
         max_age: 1_000_000,
-        cas_url: "https://example.com",
         logs: real.logs,
       }, { authoring: true }),
     ).toThrow("enrollment.signers must not contain duplicates");
@@ -254,7 +227,7 @@ describe("enrollment helpers", () => {
       }),
     ).toThrow("enrollment: ERR_WEBCAT_ENROLLMENT_TRUSTED_ROOT_MISSING");
 
-    const base = { type: "sigsum", policy: real.policy, signers: [hexToBase64Url(baseSigner)], threshold: 1, max_age: 1_000_000, cas_url: "https://example.com" };
+    const base = { type: "sigsum", policy: real.policy, signers: [hexToBase64Url(baseSigner)], threshold: 1, max_age: 1_000_000 };
     const authoring = { authoring: true };
     expect(() => parseEnrollmentObject({ ...base, logs: { ...real.logs, AAAA: "https://other.example" } }, authoring)).toThrow("enrollment.logs lists AAAA, which is not a log in the policy");
     expect(() => parseEnrollmentObject({ ...base, logs: { AAAA: "https://other.example" } }, authoring)).toThrow(/enrollment.logs must give the URL of log \S+, which the policy trusts/);
@@ -272,28 +245,6 @@ describe("enrollment helpers", () => {
         max_age: 1_000_000,
       }, { authoring: true }),
     ).toThrow("enrollment.claims keys must be OIDs");
-  });
-});
-
-describe("CAS resolution", () => {
-  it("lets an auditor walk from a log entry's checksum to the manifest", async () => {
-    const dir = await mkdtemp(path.join(tmpdir(), "webcat-cas-"));
-    const cwd = process.cwd();
-    process.chdir(dir);
-    try {
-      const canonicalManifest = JSON.stringify({ app: "demo" });
-      const { publishManifestToCas } = await import("../src/cas");
-      await publishManifestToCas(canonicalManifest);
-      // The Sigsum leaf checksum is sha256(message) where message = sha256(manifest); both are CAS object names.
-      const message = createHash("sha256").update(canonicalManifest).digest();
-      const leafChecksumHex = createHash("sha256").update(message).digest("hex");
-      const storedMessage = await readFile(path.join(dir, "cas", leafChecksumHex));
-      expect(storedMessage.equals(message)).toBe(true);
-      expect(await readFile(path.join(dir, "cas", storedMessage.toString("hex")), "utf8")).toBe(canonicalManifest);
-    } finally {
-      process.chdir(cwd);
-      await rm(dir, { recursive: true, force: true });
-    }
   });
 });
 
@@ -473,7 +424,6 @@ describe("policy and bundle parsing", () => {
           signers: [""],
           threshold: 1,
           max_age: 1_000_000,
-          cas_url: "https://example.com",
         },
         manifest: {
           files: {},
@@ -504,7 +454,6 @@ describe("policy and bundle parsing", () => {
           signers: ["abc"],
           threshold: 1,
           max_age: 1_000_000,
-          cas_url: "https://example.com",
         },
         signatures: {},
       }),
@@ -581,7 +530,7 @@ describe("init", () => {
   it("writes a config, a policy and a valid enrollment from flags alone", async () => {
     const { runInit, CSP_PRESETS } = await import("../src/init");
     const dir = await mkdtemp(path.join(tmpdir(), "webcat-init-"));
-    await runInit({ dir, origin: "https://example.org", signer: ["aa".repeat(32)], casUrl: "https://example.org/cas/" });
+    await runInit({ dir, origin: "https://example.org", signer: ["aa".repeat(32)] });
     const config = JSON.parse(await readFile(path.join(dir, "webcat.config.json"), "utf8"));
     expect(config.app).toBe("https://example.org");
     expect(config.default_csp).toBe(CSP_PRESETS.static.csp);

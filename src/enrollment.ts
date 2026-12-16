@@ -14,7 +14,6 @@ import {
   readText,
   toBase64Url,
   validateAll,
-  validateCasUrl,
   validateMaxAge,
 } from "./utils.js";
 
@@ -51,7 +50,7 @@ export const signerFromValue = async (value: string): Promise<string> =>
 // CLI-flag shape (camelCase, signers as hex, base64 or OpenSSH .pub paths) -> validated enrollment.
 export async function buildEnrollmentObject(
   o:
-    | { type?: "sigsum"; policy: string; signers: string[]; threshold: number | string; maxAge: number | string; casUrl: string; logs?: Record<string, string> }
+    | { type?: "sigsum"; policy: string; signers: string[]; threshold: number | string; maxAge: number | string; logs?: Record<string, string> }
     | { type: "sigstore"; trustedRoot: unknown; claims: unknown; maxAge: number | string },
 ): Promise<Enrollment> {
   const max_age = parseInteger(o.maxAge, "--max-age");
@@ -59,12 +58,12 @@ export async function buildEnrollmentObject(
     return parseEnrollmentObject({ type: "sigstore", trusted_root: o.trustedRoot, claims: o.claims, max_age }, { authoring: true });
   }
   const signers = await Promise.all(o.signers.map(signerFromValue));
-  return parseEnrollmentObject({ type: "sigsum", policy: o.policy, signers, threshold: parseInteger(o.threshold, "--threshold"), max_age, cas_url: o.casUrl, logs: o.logs }, { authoring: true });
+  return parseEnrollmentObject({ type: "sigsum", policy: o.policy, signers, threshold: parseInteger(o.threshold, "--threshold"), max_age, logs: o.logs }, { authoring: true });
 }
 
 // The extension's validators decide what an enrollment is; that is all that is checked on anything read from disk or
 // the network, so the CLI accepts exactly what browsers accept. When authoring (create, init) the CLI adds guards the
-// extension has no reason to enforce: key encoding, duplicate signers, OID claim keys, CAS URL, max_age range, logs <-> policy.
+// extension has no reason to enforce: key encoding, duplicate signers, OID claim keys, max_age range, logs <-> policy.
 export function parseEnrollmentObject(parsed: unknown, { authoring = false } = {}): Enrollment {
   const e = ensureObject(parsed, "enrollment");
   if (e.type !== EnrollmentTypes.Sigsum && e.type !== EnrollmentTypes.Sigstore) {
@@ -108,7 +107,6 @@ export function parseEnrollmentObject(parsed: unknown, { authoring = false } = {
               throw invalid("enrollment.signers must not contain duplicates");
             }
           },
-          () => validateCasUrl(String(enrollment.cas_url), "enrollment.cas_url"),
           () => validateMaxAge(enrollment.max_age, "enrollment.max_age"),
           () => {
             if (policyLogs instanceof Error) {

@@ -17,7 +17,7 @@ describe("command line", () => {
   it("hashes and canonicalizes the examples, including legacy flag spellings", () => {
     expect(webcat("manifest", "hash", "-i", "examples/manifest.json").stdout.trim()).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(webcat("manifest", "hash", "-m", "examples/manifest.json").stdout).toBe(webcat("manifest", "hash", "-i", "examples/manifest.json").stdout);
-    expect(webcat("enrollment", "canonicalize", "-e", "examples/enrollment.json").stdout).toMatch(/^\{"cas_url":/);
+    expect(webcat("enrollment", "canonicalize", "-e", "examples/enrollment.json").stdout).toMatch(/^\{"logs":/);
     expect(webcat("enrollment", "hash", "-i", "examples/enrollment.json").code).toBe(0);
   });
 
@@ -47,7 +47,6 @@ describe("command line", () => {
     const { stdout, code } = webcat("enrollment", "create", "-p", "/nonexistent");
     expect(code).toBe(2);
     expect(stdout).toContain("--signer is required");
-    expect(stdout).toContain("--cas-url is required");
   });
 
   it("maps usage errors to exit 2 and prints a version", () => {
