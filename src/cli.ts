@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import path from "node:path";
+import { hasSchema } from "@freedomofpress/webcat/webcat/canonicalize";
 import { Command, CommanderError, Option } from "commander";
 import { WebcatError, WebcatErrorCode } from "@freedomofpress/webcat/webcat/interfaces/errors";
 import { validateCSP } from "@freedomofpress/webcat/webcat/validators";
-import { type Enrollment, EnrollmentTypes, buildEnrollmentObject, canonicalizeEnrollment, loadEnrollment } from "./enrollment.js";
+import { type Enrollment, EnrollmentTypes, buildEnrollmentObject, canonicalizeEnrollment, loadEnrollment, migrateEnrollment } from "./enrollment.js";
 import {
   ManifestDocument,
   buildManifest,
@@ -12,6 +13,7 @@ import {
   loadManifestConfig,
   loadManifestDocument,
   manifestHash,
+  migrateManifest,
   scanDirectory,
   writeFallbackCopies,
 } from "./manifest.js";
@@ -314,6 +316,9 @@ enrollment
       log(`Warning: ${bareDomain(domain)} serves no enrollment; oracles will vote to unenroll it.`);
     } else {
       log(`Served enrollment hash: ${served.hash}`);
+      if (served.enrollment.enrollment_schema === undefined) {
+        throw invalid(`${bareDomain(domain)} serves an unversioned enrollment, which oracles no longer observe: deploy a schema 1 bundle first (bundle create migrates it)`);
+      }
       if (options.enrollment) {
         const local = enrollmentHashHex(await loadEnrollment(options.enrollment));
         if (local !== served.hash) {
@@ -419,7 +424,6 @@ manifest
     const document: ManifestDocument = { manifest: buildManifest(config, scan, timestamp) };
     const unserved = Object.keys(document.manifest.files).filter(isHostOnlyFile);
     if (unserved.length) log(`Warning: hosts usually do not serve ${unserved.join(", ")}; exclude with ${unserved.map((p) => `--exclude ${p.slice(1)}`).join(" ")}`);
-    if (!config.fallbacks.length) log("Warning: no fallbacks; extensions before 3.2.0 reject a manifest without default_fallback");
     for (const written of await writeFallbackCopies(options.directory, config, document.manifest)) log(`wrote ${written}`);
     await writeOutput(options.output, JSON.stringify(document, null, 2));
   });
@@ -434,7 +438,6 @@ manifest
   .option("-k, --key <path>", "Sigsum signing key: a private key file, or a .pub whose private key is in ssh-agent (hardware tokens)")
   .option("--token-signing-key <path>", "Rate-limit token key: a private key file, or a .pub held in ssh-agent")
   .option("--token-domain <domain>", "Domain name to use for Sigsum rate limiting")
-  .addOption(new Option("--bundle-type <type>", "Sigstore bundle type to generate").choices(["message", "dsse"]).default("message"))
   .option("--fulcio-url <url>", "Sigstore Fulcio base URL", DEFAULT_FULCIO_URL)
   .addOption(
     new Option("--rekor-api-version <version>", "Rekor API major version: 2 (tile-based log, timestamped by a TSA) or 1 (legacy rekor.sigstore.dev)")
@@ -453,8 +456,17 @@ manifest
   .option("-o, --output <path>", "Write updated manifest to a file")
   .action(async (options, command: Command) => {
     const document = await loadManifestDocument(options.input);
+    const signed = Array.isArray(document.signatures) ? document.signatures.length : Object.keys(document.signatures ?? {}).length;
+    if (!hasSchema(document.manifest)) {
+      if (signed) {
+        log("Warning: the manifest predates schema 1 and is already signed; regenerate it to migrate");
+      } else {
+        document.manifest = migrateManifest(document.manifest);
+        log("migrated the manifest to schema 1 before signing (spec manifest.md)");
+      }
+    }
     // The default enrollment path may simply not exist; an explicit one must.
-    const enrollment = await loadEnrollment(options.enrollment).catch((err) => {
+    const enrollment = await loadEnrollment(options.enrollment, { legacy: true }).catch((err) => {
       if (command.getOptionValueSource("enrollment") === "default" && err instanceof CliError && /not found/.test(err.message)) {
         log(`Warning: ${options.enrollment} not found, the signed manifest is not checked against an enrollment`);
         return undefined;
@@ -475,9 +487,6 @@ manifest
         tokenDomain: options.tokenDomain,
       });
     } else {
-      if (options.bundleType === "dsse") {
-        log("Warning: WEBCAT verifiers only accept message-signature bundles; a dsse bundle will not verify.");
-      }
       if (options.oidcToken && options.interactive) {
         throw invalid("--oidc-token and --interactive are mutually exclusive");
       }
@@ -503,7 +512,6 @@ manifest
             )
           : ciIdentityProvider(options.oidcAudience);
       await signManifestWithSigstore(document, {
-        bundleType: options.bundleType,
         fulcioUrl: options.fulcioUrl,
         rekorUrl: options.rekorUrl,
         rekorApiVersion: Number(options.rekorApiVersion) as 1 | 2,
@@ -564,7 +572,7 @@ manifest
       throw invalid("a bundle argument, or --enrollment together with --manifest, is required for manifest verify");
     }
     const bundle = enrollmentPath
-      ? { enrollment: await loadEnrollment(enrollmentPath), manifest: await loadManifestDocument(manifestPath) }
+      ? { enrollment: await loadEnrollment(enrollmentPath, { legacy: true }), manifest: await loadManifestDocument(manifestPath) }
       : await loadBundleDocument(bundlePath!);
     const result = await verifyBundle(bundle);
     if (bundle.enrollment.type === EnrollmentTypes.Sigsum) {
@@ -628,7 +636,10 @@ program
   .option("-m, --manifest <path>", "Signed manifest JSON file", "manifest.signed.json")
   .option("-o, --output <path>", "Write bundle JSON to a file")
   .action(async (options) => {
-    const [enrollment, document] = await Promise.all([loadEnrollment(options.enrollment), loadManifestDocument(options.manifest)]);
+    const [current, document] = await Promise.all([loadEnrollment(options.enrollment, { legacy: true }), loadManifestDocument(options.manifest)]);
+    // The served enrollment migrates to schema 1 here; the chain learns the new hash from enrollment submit.
+    const enrollment = migrateEnrollment(current);
+    if (enrollment !== current) log(`migrated ${options.enrollment} to schema 1 (spec server.md): run enrollment submit <domain> once this bundle is served`);
     const bundleDocument = { enrollment, manifest: document.manifest, signatures: document.signatures };
     await writeOutput(options.output, JSON.stringify(bundleDocument, null, 2));
   });
