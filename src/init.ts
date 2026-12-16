@@ -1,12 +1,13 @@
 // `webcat init`: the few answers a site needs, written as the files the other commands expect,
 // then the next steps printed. Every answer can be given as a flag, so CI never prompts.
-import { access, appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, appendFile, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { stdin, stdout } from "node:process";
 import { createInterface } from "node:readline/promises";
 import { validateCSP } from "@freedomofpress/webcat/webcat/validators";
 import { buildEnrollmentObject, signerFromValue } from "./enrollment.js";
 import { builtinPolicyText, deriveSignerKeyFromPrivateKey, generateSigsumKey, generateSigsumKeys, sigsumEnrollmentFromPolicy } from "./sigsum.js";
+import { WELL_KNOWN_DIR, publishEnrollment } from "./history.js";
 import { fetchCommunityTrustedRoot, ISSUER_V2_OID, SAN_OID, withoutRekorV1 } from "./sigstore.js";
 import { causeOf, invalid, log, readText, validateAll } from "./utils.js";
 
@@ -216,12 +217,13 @@ export async function runInit(options: InitOptions): Promise<void> {
   const files: Array<[string, string]> = [
     ["webcat.config.json", JSON.stringify(config, null, 2) + "\n"],
     ...(a.type === "sigsum" ? [["trust_policy", policyText] as [string, string]] : []),
-    [".well-known/webcat/enrollment.json", JSON.stringify(enrollment, null, 2) + "\n"],
   ];
-  await mkdir(`${a.dir}/.well-known/webcat`, { recursive: true });
   for (const [name, contents] of files) {
     await writeFile(`${a.dir}/${name}`, contents);
     log(`wrote ${name}`);
+  }
+  for (const file of await publishEnrollment(`${a.dir}/${WELL_KNOWN_DIR}`, enrollment)) {
+    log(`wrote ${path.relative(a.dir, file)}`);
   }
   const host = new URL(a.origin).host;
   const key = keyPaths[0] ?? (a.signer ?? []).find((s) => s.endsWith(".pub")) ?? "<private key, or .pub for ssh-agent>";
@@ -243,7 +245,7 @@ Next steps${dns}
   3. Build the site, then generate, sign and bundle the manifest:
        webcat manifest generate${a.type === "sigsum" ? "" : " --type sigstore"} -d <build dir> -o manifest.json      # <build dir>: the directory you serve, . if it is this one
        ${sign}
-       webcat bundle create -o .well-known/webcat/bundle.json
+       webcat bundle create -d <build dir>     # publishes bundle.json and the history files into .well-known/webcat/
   4. Deploy, then check what visitors will see:   webcat site check ${host}
   5. Ask the oracles to record the enrollment:    webcat enrollment submit ${host}
   6. Follow promotion on the chain:               webcat enrollment status ${host}

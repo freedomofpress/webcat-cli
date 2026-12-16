@@ -5,6 +5,8 @@ import { Command, CommanderError, Option } from "commander";
 import { WebcatError, WebcatErrorCode } from "@freedomofpress/webcat/webcat/interfaces/errors";
 import { validateCSP } from "@freedomofpress/webcat/webcat/validators";
 import { type Enrollment, EnrollmentTypes, buildEnrollmentObject, canonicalizeEnrollment, loadEnrollment, migrateEnrollment } from "./enrollment.js";
+import { gitRoot, gitStage } from "./git.js";
+import { WELL_KNOWN_DIR, checkHistory, enrollmentFileName, publishBundle, writeOnce } from "./history.js";
 import {
   ManifestDocument,
   buildManifest,
@@ -15,7 +17,6 @@ import {
   manifestHash,
   migrateManifest,
   scanDirectory,
-  writeFallbackCopies,
 } from "./manifest.js";
 import { describeValidity, loadBundleDocument, verifyBundle } from "./bundle.js";
 import { CSP_PRESETS, DEFAULT_MAX_AGE, SIGSUM_POLICIES, runInit } from "./init.js";
@@ -85,6 +86,13 @@ function requireOption<T>(value: T | undefined, flag: string, context: string): 
   }
   return value;
 }
+// Writes are staged in git when inside a repository (or committed on request); never silently.
+async function stageInGit(paths: string[], git: boolean | undefined, commitMessage?: string): Promise<void> {
+  if (git === false || !(await gitRoot())) return;
+  await gitStage(paths, commitMessage);
+  log(commitMessage ? `committed: ${commitMessage}` : `staged in git: ${paths.map((f) => path.relative(process.cwd(), f)).join(", ")}`);
+}
+
 // Reports every missing flag at once.
 const requireOptions = (context: string, ...flags: Array<[value: unknown, flag: string]>): void =>
   validateAll(flags.map(([value, flag]) => () => requireOption(value, flag, context)));
@@ -209,7 +217,8 @@ const enrollmentCreate = enrollment
   .description("Create an enrollment definition")
   .addOption(typeOption("Enrollment"))
   .option("-m, --max-age <seconds>", "Maximum age in seconds")
-  .option("-o, --output <path>", "Write result to file instead of stdout")
+  .option("-o, --output <path>", "Write result to file instead of stdout, with its hash-named copy next to it")
+  .option("--no-git", "Do not stage the written files in git")
   .addOption(new Option("-p, --policy-file <path>", "Sigsum policy file to compile").default("trust_policy").helpGroup(SIGSUM))
   .addOption(new Option("-s, --signer <key>", "Signer public key: hex, base64 or an OpenSSH .pub path (repeatable)").argParser(collect).helpGroup(SIGSUM))
   .addOption(new Option("-t, --threshold <k>", "Threshold for signature approval").helpGroup(SIGSUM))
@@ -275,7 +284,15 @@ enrollmentCreate.action(async (options) => {
     enrollmentObject = await buildEnrollmentObject({ type: "sigstore", trustedRoot, claims, maxAge: options.maxAge });
   }
 
-  await writeOutput(options.output, JSON.stringify(enrollmentObject, null, 2));
+  const json = JSON.stringify(enrollmentObject, null, 2) + "\n";
+  await writeOutput(options.output, json);
+  if (options.output) {
+    // The hash-named copy lives next to the enrollment: the history auditors read (spec server.md section 1).
+    const dir = path.dirname(options.output);
+    const name = enrollmentFileName(enrollmentObject);
+    log(`${(await writeOnce(dir, name, json)) ? "wrote" : "already present"} ${path.join(dir, name)}`);
+    await stageInGit([options.output, path.join(dir, name)], options.git);
+  }
 });
 
 enrollment
@@ -424,7 +441,6 @@ manifest
     const document: ManifestDocument = { manifest: buildManifest(config, scan, timestamp) };
     const unserved = Object.keys(document.manifest.files).filter(isHostOnlyFile);
     if (unserved.length) log(`Warning: hosts usually do not serve ${unserved.join(", ")}; exclude with ${unserved.map((p) => `--exclude ${p.slice(1)}`).join(" ")}`);
-    for (const written of await writeFallbackCopies(options.directory, config, document.manifest)) log(`wrote ${written}`);
     await writeOutput(options.output, JSON.stringify(document, null, 2));
   });
 
@@ -631,17 +647,47 @@ program
   .command("bundle")
   .description("Combine an enrollment and a signed manifest into a bundle")
   .command("create")
-  .description("Create a bundle from enrollment and a signed manifest")
-  .option("-e, --enrollment <path>", "Enrollment JSON file", ".well-known/webcat/enrollment.json")
+  .description("Publish a signed manifest: bundle.json and the hash-named manifest file into the well-known directory, fallbacks under hashes/, the previous bundle kept when the enrollment changed")
+  .option("-e, --enrollment <path>", "Enrollment JSON file", `${WELL_KNOWN_DIR}/enrollment.json`)
   .option("-m, --manifest <path>", "Signed manifest JSON file", "manifest.signed.json")
-  .option("-o, --output <path>", "Write bundle JSON to a file")
+  .option("-d, --directory <path>", "Built site directory, to publish the manifest's fallback documents under hashes/")
+  .option("--well-known <path>", "Directory to publish into", WELL_KNOWN_DIR)
+  .option("--commit", "Commit the written files")
+  .option("--no-git", "Do not stage the written files in git")
+  .option("-o, --output <path>", "Only write the bundle to this file (no history files)")
   .action(async (options) => {
     const [current, document] = await Promise.all([loadEnrollment(options.enrollment, { legacy: true }), loadManifestDocument(options.manifest)]);
     // The served enrollment migrates to schema 1 here; the chain learns the new hash from enrollment submit.
     const enrollment = migrateEnrollment(current);
     if (enrollment !== current) log(`migrated ${options.enrollment} to schema 1 (spec server.md): run enrollment submit <domain> once this bundle is served`);
-    const bundleDocument = { enrollment, manifest: document.manifest, signatures: document.signatures };
-    await writeOutput(options.output, JSON.stringify(bundleDocument, null, 2));
+    if (options.output) {
+      await writeOutput(options.output, JSON.stringify({ enrollment, manifest: document.manifest, signatures: document.signatures }, null, 2));
+      return;
+    }
+    const written = await publishBundle(options.wellKnown, enrollment, document, options.directory);
+    written.forEach((f) => log(`wrote ${f}`));
+    await stageInGit(written, options.git, options.commit ? `webcat: publish manifest ${document.manifest.version}` : undefined);
+  });
+
+// ---------------------------------------------------------------------------
+// history
+
+program
+  .command("history")
+  .description("The well-known directory as an append-only ledger")
+  .command("check")
+  .description("Check every hash-named file hashes to its name, the current pointers match them, and nothing was modified or deleted since a git ref (exit 1 on problems)")
+  .argument("[ref]", "Git ref to compare against (e.g. HEAD, origin/main); default: no git comparison")
+  .option("--well-known <path>", "Directory to check", WELL_KNOWN_DIR)
+  .action(async (ref: string | undefined, options) => {
+    const problems = await checkHistory(options.wellKnown, ref);
+    if (problems.length === 0) {
+      process.stdout.write(`OK: ${options.wellKnown} is consistent${ref ? ` and append-only since ${ref}` : ""}\n`);
+      return;
+    }
+    process.stdout.write(`${problems.length} problem${problems.length > 1 ? "s" : ""} in ${options.wellKnown}:\n`);
+    problems.forEach((f) => process.stdout.write(`  - ${f}\n`));
+    process.exitCode = 1;
   });
 
 // Exit codes: 0 ok, 1 negative verification result, 2 invalid input or usage, 3 external failure (see utils.ts).
