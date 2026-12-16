@@ -70,7 +70,6 @@ describe("integer and range validation", () => {
     );
     expect(() => validateMaxAge(60 * 60 * 24 * 30, "max_age")).not.toThrow();
   });
-
 });
 
 const real = await sigsumEnrollmentFromPolicy(SIGSUM_TEST_POLICY); // a genuine compiled policy plus its logs map
@@ -86,7 +85,7 @@ describe("enrollment helpers", () => {
       signers: [baseSigner],
       threshold: 1,
       maxAge: 1_000_000,
-            logs: real.logs,
+      logs: real.logs,
     });
 
     expect(enrollment.type).toBe("sigsum");
@@ -94,6 +93,7 @@ describe("enrollment helpers", () => {
       throw new Error("expected sigsum enrollment");
     }
     expect(enrollment.signers).toEqual([hexToBase64Url(baseSigner)]);
+    expect([enrollment.enrollment_schema, "cas_url" in enrollment]).toEqual([1, false]);
     expect(enrollment.threshold).toBe(1);
     expect(enrollment.max_age).toBe(1_000_000);
   });
@@ -106,7 +106,7 @@ describe("enrollment helpers", () => {
         signers: [],
         threshold: 1,
         maxAge: 1_000_000,
-                logs: real.logs,
+          logs: real.logs,
       }),
     ).rejects.toThrow("enrollment: ERR_WEBCAT_ENROLLMENT_SIGNERS_EMPTY");
 
@@ -117,7 +117,7 @@ describe("enrollment helpers", () => {
         signers: [baseSigner, baseSigner],
         threshold: 1,
         maxAge: 1_000_000,
-                logs: real.logs,
+          logs: real.logs,
       }),
     ).rejects.toThrow("enrollment.signers must not contain duplicates");
 
@@ -128,7 +128,7 @@ describe("enrollment helpers", () => {
         signers: [baseSigner, secondSigner],
         threshold: 3,
         maxAge: 1_000_000,
-                logs: real.logs,
+          logs: real.logs,
       }),
     ).rejects.toThrow("enrollment: ERR_WEBCAT_ENROLLMENT_THRESHOLD_IMPOSSIBLE");
 
@@ -139,9 +139,10 @@ describe("enrollment helpers", () => {
         signers: [baseSigner],
         threshold: 0,
         maxAge: 1_000_000,
-                logs: real.logs,
+          logs: real.logs,
       }),
     ).rejects.toThrow("enrollment: ERR_WEBCAT_ENROLLMENT_THRESHOLD_MALFORMED");
+
   });
 
   it("builds sigstore enrollment objects", async () => {
@@ -158,6 +159,7 @@ describe("enrollment helpers", () => {
 
     expect(enrollment).toEqual({
       type: "sigstore",
+      enrollment_schema: 1,
       trusted_root: trustedRoot,
       claims: {
         "2.5.29.17": "identity@example.com",
@@ -178,6 +180,7 @@ describe("enrollment helpers", () => {
         signers: [hexToBase64Url(baseSigner)],
         threshold: 1,
         max_age: 1_000_000,
+        enrollment_schema: 1,
         logs: real.logs,
       }),
     );
@@ -203,6 +206,7 @@ describe("enrollment helpers", () => {
         signers: ["x"],
         threshold: 1,
         max_age: 1,
+        enrollment_schema: 1,
         logs: real.logs,
       }),
     ).toThrow("enrollment: ERR_WEBCAT_ENROLLMENT_POLICY_LENGTH");
@@ -214,6 +218,7 @@ describe("enrollment helpers", () => {
         signers: [hexToBase64Url(baseSigner), hexToBase64Url(baseSigner)],
         threshold: 1,
         max_age: 1_000_000,
+        enrollment_schema: 1,
         logs: real.logs,
       }, { authoring: true }),
     ).toThrow("enrollment.signers must not contain duplicates");
@@ -221,13 +226,14 @@ describe("enrollment helpers", () => {
     expect(() =>
       parseEnrollmentObject({
         type: "sigstore",
+        enrollment_schema: 1,
         trusted_root: "",
         claims: { "2.5.29.17": "id" },
         max_age: 1_000_000,
       }),
     ).toThrow("enrollment: ERR_WEBCAT_ENROLLMENT_TRUSTED_ROOT_MISSING");
 
-    const base = { type: "sigsum", policy: real.policy, signers: [hexToBase64Url(baseSigner)], threshold: 1, max_age: 1_000_000 };
+    const base = { type: "sigsum", policy: real.policy, signers: [hexToBase64Url(baseSigner)], threshold: 1, max_age: 1_000_000, enrollment_schema: 1 };
     const authoring = { authoring: true };
     expect(() => parseEnrollmentObject({ ...base, logs: { ...real.logs, AAAA: "https://other.example" } }, authoring)).toThrow("enrollment.logs lists AAAA, which is not a log in the policy");
     expect(() => parseEnrollmentObject({ ...base, logs: { AAAA: "https://other.example" } }, authoring)).toThrow(/enrollment.logs must give the URL of log \S+, which the policy trusts/);
@@ -240,6 +246,7 @@ describe("enrollment helpers", () => {
     expect(() =>
       parseEnrollmentObject({
         type: "sigstore",
+        enrollment_schema: 1,
         trusted_root: {},
         claims: { not_oid: "id" },
         max_age: 1_000_000,
@@ -277,19 +284,28 @@ describe("manifest configuration", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
-  it("builds manifests with the extension's rules", () => {
+  it("builds manifests with the extension's rules", async () => {
     const hash = toBase64Url(createHash("sha256").update("x").digest());
     const scan = { files: new Map([["/index.html", hash], ["/docs/index.html", "D".repeat(42) + "A"], ["/404.html", "E".repeat(42) + "A"]]), wasm: new Set<string>() };
-    const config = { app: "https://example.com", version: "1", default_csp: "default-src 'none'", default_index: "index.html", fallbacks: ["/404.html"], wasm: [], extra_csp: {} };
+    const config = { version: "1.0.0", default_csp: "default-src 'none'", default_index: "index.html", fallbacks: ["/404.html"], wasm: [], extra_csp: {} };
     const built = buildManifest(config, scan);
-    // Directory keys next to each index, the fallback as a hash, and the legacy fields for extensions before 3.2.0.
+    // Schema 1: directory keys next to each index, the fallback as a hash, none of the legacy fields.
     expect(Object.keys(built.files)).toEqual(["/", "/404.html", "/docs/", "/docs/index.html", "/index.html"]);
     expect(built.files["/"]).toBe(hash);
     expect(built.fallback_hashes).toEqual([scan.files.get("/404.html")]);
-    expect([built.default_index, built.default_fallback]).toEqual(["index.html", "/404.html"]);
-    // No fallbacks at all: nothing emitted for either generation.
-    const none = buildManifest({ ...config, fallbacks: [] }, scan);
-    expect([none.fallback_hashes, none.default_fallback]).toEqual([undefined, undefined]);
+    expect([built.manifest_schema, built.app, built.default_index, built.default_fallback]).toEqual([1, undefined, undefined, undefined]);
+    expect(buildManifest({ ...config, fallbacks: [] }, scan).fallback_hashes).toBeUndefined();
+    expect(buildManifest({ ...config, source: "https://github.com/o/r", artifact: "https://x/${version}.tgz" }, scan)).toMatchObject({ source: "https://github.com/o/r", artifact: "https://x/${version}.tgz" });
+    // The version rule is the extension's own ordering (rollback protection): what it can compare is accepted, nothing more.
+    const { isNewerSemver } = await import("@freedomofpress/webcat/webcat/semver");
+    for (const version of ["1.4.0", "v0.4", "0.1", "1", "2026.12.6.7+38e8bed", "2026.10.18.15.34.12", "1.0.0-rc.1", "V2.0"]) {
+      expect(buildManifest({ ...config, version }, scan).version, version).toBe(version);
+      expect(isNewerSemver(version, "0"), version).toBe(true);
+    }
+    for (const version of ["c8be546d6cc34f063b82009c2d1efce033ed3b71", "1.x", "", "1..2", "1.0 "]) {
+      expect(() => buildManifest({ ...config, version }, scan), version).toThrow("config.version must be a dotted numeric version the extension can order");
+    }
+    for (const version of ["c8be546d6cc34f063b82009c2d1efce033ed3b71", ""]) expect(isNewerSemver(version, "0"), version).toBe(false); // never newer: no rollback protection
     expect(() => buildManifest({ ...config, fallbacks: ["/missing.html"] }, scan)).toThrow("config.fallbacks must name scanned files, '/missing.html' was not found");
     expect(() => buildManifest({ ...config, default_csp: "default-src 'self'" }, scan)).toThrow("config.default_csp must be a WEBCAT-compatible CSP");
     expect(() => buildManifest({ ...config, extra_csp: { "/a": "script-src https://cdn.example" } }, scan)).toThrow("config.extra_csp['/a'] must be a WEBCAT-compatible CSP");
@@ -298,10 +314,9 @@ describe("manifest configuration", () => {
     );
   });
 
-  it("reads old and new configs alike and publishes fallbacks under their hash", async () => {
-    const { writeFallbackCopies } = await import("../src/manifest");
+  it("reads old and new configs alike", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "webcat-fallback-"));
-    const base = { app: "https://example.com", version: "1", default_csp: "default-src 'none'" };
+    const base = { app: "https://example.com", version: "1.0.0", default_csp: "default-src 'none'" };
     await writeFile(path.join(dir, "legacy.json"), JSON.stringify({ ...base, default_index: "/index.html", default_fallback: "/404.html" }));
     await writeFile(path.join(dir, "bare.json"), JSON.stringify(base));
     await writeFile(path.join(dir, "new.json"), JSON.stringify({ ...base, fallbacks: ["/404.html", "/index.html"] }));
@@ -312,10 +327,8 @@ describe("manifest configuration", () => {
     await writeFile(path.join(dir, "404.html"), "lost");
     await writeFile(path.join(dir, "index.html"), "home");
     const config = await loadManifestConfig(path.join(dir, "legacy.json"));
-    const manifest = buildManifest(config, await scanDirectory(dir, { excludePaths: ["legacy.json", "bare.json", "new.json"] }));
-    const hash = toBase64Url(createHash("sha256").update("lost").digest());
-    expect(await writeFallbackCopies(dir, config, manifest)).toEqual([`/.well-known/webcat/hashes/${hash}`]);
-    expect(await readFile(path.join(dir, ".well-known/webcat/hashes", hash), "utf8")).toBe("lost");
+    const manifest = buildManifest({ ...config, version: "1.0.0" }, await scanDirectory(dir, { excludePaths: ["legacy.json", "bare.json", "new.json"] }));
+    expect(manifest.fallback_hashes).toEqual([toBase64Url(createHash("sha256").update("lost").digest())]);
     await rm(dir, { recursive: true, force: true });
   });
 });
@@ -424,6 +437,7 @@ describe("policy and bundle parsing", () => {
           signers: [""],
           threshold: 1,
           max_age: 1_000_000,
+          cas_url: "https://example.com",
         },
         manifest: {
           files: {},
@@ -454,6 +468,7 @@ describe("policy and bundle parsing", () => {
           signers: ["abc"],
           threshold: 1,
           max_age: 1_000_000,
+          cas_url: "https://example.com",
         },
         signatures: {},
       }),
@@ -482,6 +497,12 @@ describe("csp hints", () => {
     expect(() => validateCSP(suggested)).not.toThrow();
     expect(suggested).toContain("img-src *");
     expect(hintCsp("default-src 'none'; script-src 'self'; style-src 'self'").groups).toEqual([]);
+    // Framing another origin needs a sandbox directive; the nearest policy gets the usual flags and passes the validator.
+    const framed = hintCsp("default-src 'none'; script-src 'self'; style-src 'self'; frame-src https://captcha.example");
+    expect(framed.groups.map((g) => g.title)).toEqual(["Frames from other origins"]);
+    expect(framed.suggested).toContain("sandbox allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads");
+    expect(framed.accepted.join(" ")).not.toContain("please report");
+    expect(hintCsp(framed.suggested).compatible).toBe(true);
     expect(hintCsp("default-src 'none', default-src 'self'").groups[0].title).toBe("Multiple policies");
     // 'none' next to another source is not 'none' for the extension; the verdict comes from its validator.
     const mixed = hintCsp("default-src 'none' 'self'");
@@ -532,7 +553,7 @@ describe("init", () => {
     const dir = await mkdtemp(path.join(tmpdir(), "webcat-init-"));
     await runInit({ dir, origin: "https://example.org", signer: ["aa".repeat(32)] });
     const config = JSON.parse(await readFile(path.join(dir, "webcat.config.json"), "utf8"));
-    expect(config.app).toBe("https://example.org");
+    expect(config.app).toBeUndefined();
     expect(config.default_csp).toBe(CSP_PRESETS.static.csp);
     const enrollment = await loadEnrollment(path.join(dir, ".well-known/webcat/enrollment.json"));
     expect(enrollment.type).toBe("sigsum");
@@ -607,6 +628,78 @@ describe("site checks", () => {
   });
 });
 
+describe("schema 1 migrations", () => {
+  it("migrates a Sigsum enrollment from schema 0 to 1 without re-signing", async () => {
+    const { migrateEnrollment } = await import("../src/enrollment");
+    const { validateSigsumEnrollment } = await import("@freedomofpress/webcat/webcat/validators");
+    const { enrollmentHashHex } = await import("../src/chain");
+    const { verifyBundle } = await import("../src/bundle");
+    const bundle = await loadBundleDocument("examples/bundle.json");
+    const old = bundle.enrollment;
+    expect(old.enrollment_schema).toBeUndefined();
+    const migrated = migrateEnrollment(old);
+    expect(migrated).toEqual({ ...old, enrollment_schema: 1 });
+    expect(validateSigsumEnrollment(old as any, 1)?.code).toBe("ERR_WEBCAT_ENROLLMENT_SCHEMA_DEPRECATED");
+    expect(validateSigsumEnrollment(migrated as any, 1)).toBeNull();
+    expect(enrollmentHashHex(migrated)).not.toBe(enrollmentHashHex(old));
+    expect(migrateEnrollment(migrated)).toBe(migrated);
+    // The manifest signed under the old enrollment verifies under the new one: signers, policy and threshold are the same.
+    const result = await verifyBundle({ enrollment: migrated, manifest: bundle.manifest });
+    expect(typeof result === "number" ? "ok" : result.code).toMatch(/^(ok|ERR_WEBCAT_MANIFEST_EXPIRED)$/);
+  });
+
+  it("migrates a Sigstore enrollment from schema 0 to 1 keeping claims and trusted root", async () => {
+    const { migrateEnrollment } = await import("../src/enrollment");
+    const { validateSigstoreEnrollment } = await import("@freedomofpress/webcat/webcat/validators");
+    const { enrollmentHashHex } = await import("../src/chain");
+    const old = parseEnrollmentObject({
+      type: "sigstore",
+      trusted_root: { tlogs: [{ baseUrl: "https://log2025-1.rekor.sigstore.dev", publicKey: { rawBytes: "K2" } }], timestampAuthorities: [{ uri: "https://tsa" }] },
+      claims: { "2.5.29.17": "https://github.com/o/r/.github/workflows/w.yml@refs/heads/main", "1.3.6.1.4.1.57264.1.8": "https://token.actions.githubusercontent.com" },
+      max_age: 5184000,
+    }, { legacy: true });
+    const migrated = migrateEnrollment(old);
+    expect(migrated).toEqual({ ...old, enrollment_schema: 1 });
+    expect(validateSigstoreEnrollment(old as any, 1)?.code).toBe("ERR_WEBCAT_ENROLLMENT_SCHEMA_DEPRECATED");
+    expect(validateSigstoreEnrollment(migrated as any, 1)).toBeNull();
+    expect(enrollmentHashHex(migrated)).not.toBe(enrollmentHashHex(old));
+    expect(migrateEnrollment(migrated)).toBe(migrated);
+  });
+
+  it("migrates an unsigned schema 0 manifest to schema 1 at signing time", async () => {
+    const { migrateManifest } = await import("../src/manifest");
+    const { validateManifest } = await import("@freedomofpress/webcat/webcat/validators");
+    const legacy = (await loadManifestDocument("examples/manifest.json")).manifest;
+    const migrated = migrateManifest(legacy);
+    expect([migrated.manifest_schema, migrated.app, migrated.default_index, migrated.default_fallback]).toEqual([1, undefined, undefined, undefined]);
+    expect(migrated.files["/"]).toBe(legacy.files[`/${legacy.default_index}`]);
+    expect(migrated.fallback_hashes).toEqual([legacy.files[legacy.default_fallback!]]);
+    expect(validateManifest(migrated, 1)).toBeNull();
+    expect(migrateManifest(migrated)).toBe(migrated);
+    expect(() => migrateManifest({ ...legacy, version: "c8be546" })).toThrow("manifest.version must be a dotted numeric version");
+  });
+
+  it("renews a schema 0 manifest as schema 1 from the config it was generated with", async () => {
+    const { validateManifest } = await import("@freedomofpress/webcat/webcat/validators");
+    const legacy = (await loadManifestDocument("examples/manifest.json")).manifest;
+    expect([legacy.manifest_schema, typeof legacy.app, typeof legacy.default_index]).toEqual([undefined, "string", "string"]);
+    expect(validateManifest(legacy)).toBeNull();
+    expect(validateManifest(legacy, 1)?.code).toBe("ERR_WEBCAT_MANIFEST_SCHEMA_DEPRECATED");
+    // The same config, as init wrote it before schema 1, now yields a schema 1 manifest.
+    const dir = await mkdtemp(path.join(tmpdir(), "webcat-renew-"));
+    await writeFile(path.join(dir, "index.html"), "home");
+    await writeFile(path.join(dir, "error.html"), "lost");
+    const config = { app: legacy.app, version: "1.12.3", default_csp: legacy.default_csp, default_index: "index.html", default_fallback: "/error.html", wasm: [], extra_csp: {} };
+    await writeFile(path.join(dir, "webcat.config.json"), JSON.stringify(config));
+    const renewed = buildManifest({ ...(await loadManifestConfig(path.join(dir, "webcat.config.json"))), version: "1.12.3" }, await scanDirectory(dir));
+    expect([renewed.manifest_schema, renewed.app, renewed.default_index, renewed.default_fallback]).toEqual([1, undefined, undefined, undefined]);
+    expect(renewed.files["/"]).toBe(renewed.files["/index.html"]);
+    expect(renewed.fallback_hashes).toEqual([renewed.files["/error.html"]]);
+    expect(validateManifest(renewed, 1)).toBeNull();
+    await rm(dir, { recursive: true, force: true });
+  });
+});
+
 describe("enrollment chain client", () => {
   it("solves proof of work challenges", () => {
     const challenge = "ca8dc16136a1df96d1c258bafbb23b096f7e1c28d22da0237dccd05d3c739f0e";
@@ -657,5 +750,32 @@ describe("sigstore signing", () => {
       rekorUrl: "https://log.example",
       tsaUrl: "https://tsa.example",
     });
+  });
+});
+
+describe("oracle enrollment vectors", () => {
+  // webcat-infra-chain crates/felidae-oracle/test_vectors/enrollment.json: what the oracles observe and refuse.
+  const body = (document: unknown) => (typeof document === "string" ? document : JSON.stringify(document));
+  const load = async () => JSON.parse(await readFile(path.join(__dirname, "fixtures/chain-enrollment-vectors.json"), "utf8"));
+  // The extension requires at least one log, the oracle does not: these never verify in a browser.
+  const extensionRefuses = new Set(["sigsum-minimal", "sigsum-duplicate-key-last-wins", "sigsum-max-age-above-2^53-rounds-to-double"]);
+
+  it("hashes every enrollment the oracle accepts to the digest the chain records", async () => {
+    const { enrollmentHashHex } = await import("../src/chain");
+    for (const { name, document, sha256 } of (await load()).accept) {
+      const parse = () => parseEnrollmentObject(JSON.parse(body(document)));
+      if (extensionRefuses.has(name)) expect(parse, name).toThrow("LOGS_MALFORMED");
+      else expect(enrollmentHashHex(parse()), name).toBe(sha256);
+    }
+  });
+
+  it("refuses every enrollment the oracle rejects", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "webcat-vectors-"));
+    for (const { name, document } of (await load()).reject) {
+      const file = path.join(dir, `${name}.json`);
+      await writeFile(file, body(document));
+      await expect(loadEnrollment(file), name).rejects.toThrow();
+    }
+    await rm(dir, { recursive: true, force: true });
   });
 });

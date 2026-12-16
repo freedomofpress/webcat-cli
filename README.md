@@ -217,7 +217,7 @@ Example – hash the sample enrollment definition:
 
 ```sh
 webcat enrollment hash -i examples/enrollment.json
-# => sMShxw62oTUjfzQ35Q5WOnQria1sXHMdI3e9lqODk6c
+# => RsqUxD4bZS5tbfBVAiWd7stB85BaBEeTgVgQexgc26E
 ```
 
 The canonicalized document (useful for audits) can be produced with:
@@ -239,6 +239,27 @@ webcat enrollment create \
   --max-age 3600
 ```
 
+### Migrating an existing site
+
+Enrollments and manifests gained a schema field (spec server.md and manifest.md). Extension 3.3.0
+accepts both generations; a later release will set a minimum and reject the old one. There is
+nothing to run on purpose: the commands a release already goes through migrate as they go.
+
+1. In `webcat.config.json`: drop `app`; `version` must be a dotted numeric version the extension can
+   order (`1.4.0`, `2026.12.6`), not a commit hash.
+2. Fix the policy if `csp hint` rejects it; extension 3.3.0 requires a `sandbox` directive on a
+   policy that can frame another origin.
+3. Generate, sign and bundle as usual, then deploy and run `webcat enrollment submit <domain>`:
+   the enrollment hash changed, and the chain must record it.
+
+- `manifest generate` writes schema 1 from the same `webcat.config.json`; `manifest sign`
+  migrates an unsigned schema 0 manifest before signing. Either verifies under the existing
+  enrollment, old or new.
+- `bundle create` writes the enrollment as schema 1 (no `cas_url`). Nothing signatures depend on
+  changes, so the signed manifest keeps verifying and no re-signing is needed. The hash does
+  change: keep serving the previous bundle as `bundle-prev.json` until the chain records the
+  new hash.
+
 ### Submitting and checking an enrollment
 
 Once `enrollment.json` is served at `https://<domain>/.well-known/webcat/enrollment.json`,
@@ -254,12 +275,21 @@ webcat enrollment status example.com
 `enrollment status` prints the hash the domain serves, what the chain holds (canonical,
 pending, and live oracle votes), and the entry in the published list. Hashes are hex
 `sha256` of the canonical enrollment, the same value `enrollment hash` prints in base64url.
-`enrollment submit` refuses to run when the domain serves no enrollment unless `--unenroll`
+Since chain 0.5.0 the oracles only observe schema 1 enrollments: `enrollment hash`,
+`enrollment canonicalize` and `submit --enrollment` refuse an unversioned enrollment, or one with
+fields the oracles reject, and `submit` stops when the domain still serves one (deploy a bundle
+first, `bundle create` migrates the enrollment). `enrollment submit` refuses to run when the domain serves no enrollment unless `--unenroll`
 is given, because oracles would then vote to remove the domain. `--dry-run` performs every
 check and the proof of work without submitting. `--chain-api` and `--oracle` point at other
 infrastructure.
 
 ## Manifest helpers
+
+`manifest generate` writes a schema 1 manifest (`manifest_schema: 1`, spec manifest.md): directory
+keys in `files`, `fallback_hashes`, optional `source` and `artifact`, and none of `app`,
+`default_index` or `default_fallback`. It is hashed under RFC 8785 (JCS), as extension 3.3.0 does,
+and verifies under any enrollment, schema 1 or older. Extensions from 3.2.0 accept it; older ones
+do not. Manifests without `manifest_schema` keep verifying under the OLPC hash they were signed with.
 
 The `manifest` namespace operates on WEBCAT manifests:
 
@@ -424,7 +454,7 @@ EOF
 
 cat > webcat.config.json <<'EOF'
 {
-  "app": "https://github.com/element-hq/element-web",
+  "source": "https://github.com/element-hq/element-web",
   "version": "1.12.3",
   "default_csp": "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; img-src * blob: data:; connect-src * blob:; font-src 'self' data: ; media-src * blob: data:; child-src blob: data:; worker-src 'self'; frame-src blob: data:; form-action 'self'; manifest-src 'self'; frame-ancestors 'self'",
   "fallbacks": ["/error.html"],
@@ -476,8 +506,10 @@ or a JSON equivalent) matching the schema below:
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `app` | string | Origin URL of the application being packaged. |
-| `version` | string | Git tag to be used for reproducibility and auditing. |
+| `source` | string | Optional. Git repository URL the site is built from; `version` should be a tag there. Auditors rebuild from it. |
+| `artifact` | string | Optional. Release archive URL template containing `${version}`; auditors fetch it. |
+| `version` | string | Version of this release. Semantic versioning is recommended; what is required is what the extension can order for rollback protection: a leading `v`, dot-separated numbers, optional pre-release and build suffixes (`1.4.0`, `v0.4`, `2026.12.6+38e8bed`). A commit hash is refused. |
+| `app` | string | Deprecated and ignored: manifests no longer carry it. |
 | `default_csp` | string | Base Content-Security-Policy applied to all assets. |
 | `default_index` | string | Optional, `index.html`. The file a directory path stands for: `/docs/` gets the hash of `/docs/index.html`. |
 | `fallbacks` | string[] | Optional, `["/<default_index>"]`. Pages the extension also accepts at any path on a navigation: a SPA shell, a 404 page. Each is published at `/.well-known/webcat/hashes/<hash>` by `manifest generate`, and `site check` warns when one is not served there. `default_fallback` (one path) is the pre-3.2.0 spelling and still accepted. |

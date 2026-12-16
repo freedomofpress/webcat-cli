@@ -61,7 +61,7 @@ export async function fetchServedEnrollment(domain: string): Promise<{ hash: str
   const parsed = await response.json().catch((err) => {
     throw invalid(`served enrollment at ${url} is not valid JSON: ${causeOf(err)}`);
   });
-  const enrollment = parseEnrollmentObject(parsed);
+  const enrollment = parseEnrollmentObject(parsed, { legacy: true }); // status and site check report an unversioned site as is
   return { hash: enrollmentHashHex(enrollment), enrollment };
 }
 
