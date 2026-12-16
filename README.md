@@ -182,16 +182,6 @@ everywhere a key is expected: `init --keys 0 --signer ~/.ssh/webcat.pub`,
 `manifest sign -k ~/.ssh/webcat.pub`, `--token-signing-key token.pub`. The key must be a plain
 ed25519 key (FIDO2 `sk-ed25519` keys produce a different signature format and do not work).
 
-### Content-addressable storage (`cas_url`)
-
-A Sigsum enrollment names a `cas_url`. Each `manifest sign` writes two objects under `./cas/`,
-named by their SHA-256: the submitted message (the manifest's SHA-256) and the canonical manifest.
-A log entry's checksum is the SHA-256 of the message, so an auditor fetches `cas_url/<checksum>`
-to get the message and `cas_url/<sha256 of message>` to get the manifest; the site must serve the
-`cas/` directory at `cas_url` as static files (any https URL you control works, for example
-`https://example.org/cas/`). With `WEBCAT_CAS_S3_ENDPOINT`, `WEBCAT_CAS_S3_BUCKET` and
-`WEBCAT_CAS_S3_TOKEN` set, `manifest sign` also uploads them to an S3-compatible bucket.
-
 `init` asks the few things a site needs (origin, Sigsum or Sigstore, a CSP preset, signer keys
 or a signing identity), writes `webcat.config.json`, a Sigsum `trust_policy`, and
 `.well-known/webcat/enrollment.json`, and prints the next steps. Every answer is also a flag,
@@ -199,7 +189,7 @@ so it runs unattended in CI:
 
 ```sh
 webcat init
-webcat init --origin https://example.org --signer <hex pubkey> --cas-url https://example.org/cas/
+webcat init --origin https://example.org --signer <hex pubkey>
 webcat init --origin https://example.org --type sigstore --identity you@example.org --issuer https://accounts.google.com
 ```
 
@@ -452,7 +442,6 @@ webcat enrollment create \
   --policy-file trust_policy \
   --threshold 1 \
   --max-age 15552000 \
-  --cas-url https://cas.demoelement.com \
   --signer "$HEX1" \
   --signer "$HEX2" \
   --output enrollment.json
