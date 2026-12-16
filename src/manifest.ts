@@ -1,4 +1,4 @@
-import { copyFile, mkdir, readFile, readdir, stat } from "node:fs/promises";
+import { readFile, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import type { SerializedBundle } from "@sigstore/bundle";
 import type { Manifest, SigsumSignatures } from "@freedomofpress/webcat/webcat/interfaces/bundle";
@@ -19,7 +19,7 @@ export type ManifestConfig = Omit<ManifestContent, "files" | "timestamp" | "vers
 // order just as well, a bare commit hash does not.
 const ORDERABLE_VERSION = /^v?\d+(\.\d+)*(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/i;
 
-// Where each fallback is published under its hash, so auditors can find what the manifest accepts.
+// Where each fallback is served under its hash (bundle create publishes them), so auditors can find what the manifest accepts.
 export const HASHES_PATH = "/.well-known/webcat/hashes/";
 export type ManifestSignatures = SigsumSignatures | SerializedBundle[];
 
@@ -59,7 +59,9 @@ const isRecordOfStrings = (value: unknown): value is Record<string, string> =>
   typeof value === "object" && value !== null && !Array.isArray(value) && Object.values(value).every((v) => typeof v === "string");
 
 // Everything the extension checks on a manifest, plus its CSP rules on every policy string, plus `more`.
-export function validateManifestContent(manifest: ManifestContent, subject = "manifest", more: Array<() => void> = []): void {
+// policy: false skips the CSP rules, which are the extension's runtime policy of the day, not part of what was signed;
+// a history record is parsed that way, a manifest being written is not.
+export function validateManifestContent(manifest: ManifestContent, subject = "manifest", more: Array<() => void> = [], { policy = true } = {}): void {
   const policies = [["default_csp", manifest.default_csp], ...Object.entries(manifest.extra_csp ?? {}).map(([k, v]) => [`extra_csp['${k}']`, v])];
   validateAll([
     () => check(validateManifest(manifest), subject),
@@ -84,6 +86,7 @@ export function validateManifestContent(manifest: ManifestContent, subject = "ma
       if (typeof csp !== "string") {
         throw invalid(`${subject}.${field} must be a CSP string`);
       }
+      if (!policy) return;
       try {
         validateCSP(csp);
       } catch (err) {
@@ -213,18 +216,6 @@ export function buildManifest(config: ManifestConfig, scan: DirectoryScanResult,
   return manifest;
 }
 
-// Copies each fallback to <directory>/.well-known/webcat/hashes/<hash>; returns the paths written.
-export async function writeFallbackCopies(directory: string, config: ManifestConfig, manifest: ManifestContent): Promise<string[]> {
-  const written: string[] = [];
-  for (const p of config.fallbacks) {
-    const target = `${HASHES_PATH}${manifest.files[p]}`;
-    await mkdir(path.join(directory, HASHES_PATH), { recursive: true });
-    await copyFile(path.join(directory, p), path.join(directory, target));
-    written.push(target);
-  }
-  return written;
-}
-
 // The manifest as a 3.2.0 extension reads it: legacy default_index and default_fallback rewritten
 // into directory keys and fallback_hashes, explicit values winning.
 export function effectiveManifest(manifest: ManifestContent): ManifestContent {
@@ -269,7 +260,7 @@ function parseManifestSignatures(value: unknown): ManifestSignatures | undefined
   return inner;
 }
 
-export function parseManifestDocumentObject(parsed: unknown): ManifestDocument {
+export function parseManifestDocumentObject(parsed: unknown, { policy = true } = {}): ManifestDocument {
   const document = ensureObject(parsed, "manifest");
   const manifest = ensureObject(document.manifest, "manifest.manifest");
   manifest.wasm ??= [];
@@ -277,7 +268,7 @@ export function parseManifestDocumentObject(parsed: unknown): ManifestDocument {
   if (!isRecordOfStrings(manifest.extra_csp)) {
     throw invalid("manifest.manifest.extra_csp must map path prefixes to CSP strings");
   }
-  validateManifestContent(manifest as unknown as ManifestContent, "manifest.manifest");
+  validateManifestContent(manifest as unknown as ManifestContent, "manifest.manifest", [], { policy });
   return { manifest: manifest as unknown as ManifestContent, signatures: parseManifestSignatures(document.signatures) };
 }
 
