@@ -1,5 +1,5 @@
 import { EnrollmentTypes, type Enrollment, type SigsumEnrollment, type SigstoreEnrollment } from "@freedomofpress/webcat/webcat/interfaces/bundle";
-import { canonicalize } from "@freedomofpress/webcat/webcat/canonicalize";
+import { canonicalizeJCS } from "@freedomofpress/crypto-browser";
 import { validateSigstoreEnrollment, validateSigsumEnrollment } from "@freedomofpress/webcat/webcat/validators";
 import { parseCompiledPolicy } from "@freedomofpress/sigsum/dist/compiledPolicy.js";
 import {
@@ -47,7 +47,7 @@ export function signerFromOpenSsh(line: string): string {
 export const signerFromValue = async (value: string): Promise<string> =>
   value.endsWith(".pub") ? signerFromOpenSsh(await readText(value, "signer public key")) : parseSignerKey(value);
 
-// CLI-flag shape (camelCase, signers as hex, base64 or OpenSSH .pub paths) -> validated enrollment.
+// CLI-flag shape (camelCase, signers as hex, base64 or OpenSSH .pub paths) -> validated schema 1 enrollment (spec server.md).
 export async function buildEnrollmentObject(
   o:
     | { type?: "sigsum"; policy: string; signers: string[]; threshold: number | string; maxAge: number | string; logs?: Record<string, string> }
@@ -55,30 +55,62 @@ export async function buildEnrollmentObject(
 ): Promise<Enrollment> {
   const max_age = parseInteger(o.maxAge, "--max-age");
   if (o.type === "sigstore") {
-    return parseEnrollmentObject({ type: "sigstore", trusted_root: o.trustedRoot, claims: o.claims, max_age }, { authoring: true });
+    return parseEnrollmentObject({ type: "sigstore", enrollment_schema: 1, trusted_root: o.trustedRoot, claims: o.claims, max_age }, { authoring: true });
   }
   const signers = await Promise.all(o.signers.map(signerFromValue));
-  return parseEnrollmentObject({ type: "sigsum", policy: o.policy, signers, threshold: parseInteger(o.threshold, "--threshold"), max_age, logs: o.logs }, { authoring: true });
+  return parseEnrollmentObject(
+    { type: "sigsum", enrollment_schema: 1, policy: o.policy, signers, threshold: parseInteger(o.threshold, "--threshold"), max_age, logs: o.logs },
+    { authoring: true },
+  );
+}
+
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const SIGSUM_FIELDS = ["type", "enrollment_schema", "signers", "threshold", "policy", "max_age", "logs"];
+const SIGSTORE_FIELDS = ["type", "enrollment_schema", "trusted_root", "claims", "max_age"];
+
+// What the oracles refuse to observe beyond the extension's validators (webcat-infra-chain,
+// crates/felidae-oracle/src/enrollment.rs): unknown fields, a trusted root that is no object, blank claims, log keys
+// that are not base64url. Schema 0 still carried cas_url.
+function oracleChecks(e: Record<string, unknown>): Array<() => void> {
+  const sigstore = e.type === EnrollmentTypes.Sigstore;
+  const allowed = [...(sigstore ? SIGSTORE_FIELDS : SIGSUM_FIELDS), ...(e.enrollment_schema === undefined ? ["cas_url"] : [])];
+  const entries = (value: unknown) => (typeof value === "object" && value !== null ? Object.entries(value) : []);
+  return [
+    () => {
+      const unknown = Object.keys(e).filter((key) => !allowed.includes(key));
+      if (unknown.length) throw invalid(`enrollment has fields the oracles reject: ${unknown.join(", ")}`);
+    },
+    () => {
+      if (sigstore) ensureObject(e.trusted_root, "enrollment.trusted_root");
+    },
+    ...entries(sigstore ? e.claims : undefined).map(([oid, value]) => () => {
+      if (!oid.trim() || typeof value !== "string" || !value.trim()) throw invalid(`enrollment.claims[${JSON.stringify(oid)}] must have a non-blank OID and value`);
+    }),
+    ...entries(sigstore ? undefined : e.logs).map(([key]) => () => {
+      if (!BASE64URL_RE.test(key)) throw invalid(`enrollment.logs key ${JSON.stringify(key)} must be base64url`);
+    }),
+  ];
 }
 
 // The extension's validators decide what an enrollment is; that is all that is checked on anything read from disk or
 // the network, so the CLI accepts exactly what browsers accept. When authoring (create, init) the CLI adds guards the
 // extension has no reason to enforce: key encoding, duplicate signers, OID claim keys, max_age range, logs <-> policy.
-export function parseEnrollmentObject(parsed: unknown, { authoring = false } = {}): Enrollment {
+export function parseEnrollmentObject(parsed: unknown, { authoring = false, legacy = false } = {}): Enrollment {
   const e = ensureObject(parsed, "enrollment");
   if (e.type !== EnrollmentTypes.Sigsum && e.type !== EnrollmentTypes.Sigstore) {
     throw invalid("enrollment.type must be 'sigsum' or 'sigstore'; browsers reject enrollments without it");
   }
-  const encodable = () => {
-    if (canonicalize(e) === null) {
-      throw invalid("enrollment must contain only strings, integers, booleans, null, arrays and objects");
-    }
-  };
+  // History, bundles and served files may predate schema 1; anything the CLI hashes or submits may not.
+  if (!legacy && e.enrollment_schema === undefined) {
+    throw invalid("enrollment has no enrollment_schema: oracles no longer observe unversioned enrollments; bundle create (or release) migrates it to schema 1");
+  }
+  const encodable = () => canonicalizeEnrollment(e as unknown as Enrollment);
   if (e.type === EnrollmentTypes.Sigstore) {
     const enrollment = e as unknown as SigstoreEnrollment;
     validateAll([
       () => check(validateSigstoreEnrollment(enrollment), "enrollment"),
       encodable,
+      ...oracleChecks(e),
       ...(authoring
         ? [
             () => {
@@ -99,6 +131,7 @@ export function parseEnrollmentObject(parsed: unknown, { authoring = false } = {
   validateAll([
     () => check(validateSigsumEnrollment(enrollment), "enrollment"),
     encodable,
+    ...oracleChecks(e),
     ...(authoring
       ? [
           ...signers.map((signer, i) => () => decodeKeyMaterial(String(signer), `enrollment.signers[${i}]`)),
@@ -136,13 +169,23 @@ export function parseEnrollmentObject(parsed: unknown, { authoring = false } = {
   return enrollment;
 }
 
-// Same canonical form the oracles and the extension hash.
-export function canonicalizeEnrollment(enrollment: Enrollment): string {
-  const canonical = canonicalize(enrollment);
-  if (canonical === null) {
-    throw invalid("enrollment must contain only strings, integers, booleans, null, arrays and objects");
-  }
-  return canonical;
+// Schema 0 -> 1 (spec server.md): enrollment_schema 1 and no cas_url. Signers, policy, threshold, claims and trusted
+// root are untouched, so manifests signed under the old enrollment verify under the new one; only the hash changes.
+export function migrateEnrollment(enrollment: Enrollment): Enrollment {
+  if (enrollment.enrollment_schema !== undefined) return enrollment;
+  const { cas_url: _cas, ...rest } = enrollment as SigsumEnrollment;
+  return parseEnrollmentObject({ ...rest, enrollment_schema: 1 }, { authoring: true });
 }
 
-export const loadEnrollment = async (path: string): Promise<Enrollment> => parseEnrollmentObject(await readJson(path, "enrollment"));
+// Same canonical form the oracles and the extension hash.
+// The extension hashes every enrollment under JCS (originstate.ts), whatever its schema.
+export function canonicalizeEnrollment(enrollment: Enrollment): string {
+  try {
+    return canonicalizeJCS(enrollment);
+  } catch (err) {
+    throw invalid(`enrollment must contain only strings, integers, booleans, null, arrays and objects: ${causeOf(err)}`);
+  }
+}
+
+export const loadEnrollment = async (path: string, options?: { legacy?: boolean }): Promise<Enrollment> =>
+  parseEnrollmentObject(await readJson(path, "enrollment"), options);

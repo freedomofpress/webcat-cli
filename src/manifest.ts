@@ -2,16 +2,22 @@ import { copyFile, mkdir, readFile, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import type { SerializedBundle } from "@sigstore/bundle";
 import type { Manifest, SigsumSignatures } from "@freedomofpress/webcat/webcat/interfaces/bundle";
-import { canonicalize } from "@freedomofpress/webcat/webcat/canonicalize";
+import { canonicalForm, hasSchema } from "@freedomofpress/webcat/webcat/canonicalize";
 import { validateCSP, validateManifest } from "@freedomofpress/webcat/webcat/validators";
 import { causeOf, check, ensureObject, invalid, readJson, sha256, toBase64Url, validateAll } from "./utils.js";
 
 export type ManifestContent = Manifest;
-// What webcat.config.json holds: fallbacks are paths here and hashes in the manifest.
-export type ManifestConfig = Omit<ManifestContent, "files" | "timestamp" | "default_index" | "default_fallback" | "fallback_hashes"> & {
+// What webcat.config.json holds: fallbacks are paths here and hashes in the manifest. app is accepted and ignored.
+export type ManifestConfig = Omit<ManifestContent, "files" | "timestamp" | "version" | "manifest_schema" | "default_index" | "default_fallback" | "fallback_hashes"> & {
+  version: string;
   default_index: string;
   fallbacks: string[];
 };
+
+// What the extension can order for its rollback protection (webcat semver.ts): a leading v, dot-separated numbers,
+// optional pre-release and build metadata. Semver as in spec manifest.md is the recommendation; calendar versions
+// order just as well, a bare commit hash does not.
+const ORDERABLE_VERSION = /^v?\d+(\.\d+)*(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/i;
 
 // Where each fallback is published under its hash, so auditors can find what the manifest accepts.
 export const HASHES_PATH = "/.well-known/webcat/hashes/";
@@ -57,6 +63,11 @@ export function validateManifestContent(manifest: ManifestContent, subject = "ma
   const policies = [["default_csp", manifest.default_csp], ...Object.entries(manifest.extra_csp ?? {}).map(([k, v]) => [`extra_csp['${k}']`, v])];
   validateAll([
     () => check(validateManifest(manifest), subject),
+    () => {
+      if (hasSchema(manifest) && !ORDERABLE_VERSION.test(String(manifest.version))) {
+        throw invalid(`${subject}.version must be a dotted numeric version the extension can order, such as 1.4.0 or 2026.12.6 (a commit hash is not), got '${manifest.version}'`);
+      }
+    },
     ...more,
     // Extensions before 3.2.0 require both and reject a manifest whose entries do not resolve (#263).
     () => {
@@ -96,14 +107,10 @@ export async function loadManifestConfig(configPath: string): Promise<ManifestCo
   // default_fallback is the pre-3.2.0 spelling of a single fallback (#263).
   const fallbacks = c.fallbacks ?? (c.default_fallback === undefined ? [`/${String(c.default_index).replace(/^\/+/, "")}`] : [c.default_fallback]);
   validateAll([
-    () => {
-      try {
-        new URL(str("app"));
-      } catch (err) {
-        throw invalid(`config.app must be a valid URL: ${causeOf(err)}`);
-      }
-    },
     ...["version", "default_csp", "default_index"].map((key) => () => str(key)),
+    ...["source", "artifact"].map((key) => () => {
+      if (c[key] !== undefined) str(key);
+    }),
     () => {
       if (!Array.isArray(fallbacks) || !fallbacks.every((f) => typeof f === "string" && f.startsWith("/"))) {
         throw invalid("config.fallbacks must be an array of '/'-prefixed paths");
@@ -122,7 +129,8 @@ export async function loadManifestConfig(configPath: string): Promise<ManifestCo
   ]);
   // CSP, index and fallback are checked with the extension's rules once the manifest is built.
   return {
-    app: str("app"),
+    ...(c.source !== undefined ? { source: str("source") } : {}),
+    ...(c.artifact !== undefined ? { artifact: str("artifact") } : {}),
     version: str("version"),
     default_csp: str("default_csp"),
     default_index: str("default_index").replace(/^\/+/, ""), // appended to directory paths
@@ -173,10 +181,8 @@ export async function scanDirectory(rootDir: string, options: DirectoryScanOptio
   return result;
 }
 
-// A 3.2.0 manifest (directory keys, fallback_hashes) that extensions before 3.2.0 still read through
-// default_index and default_fallback (#263); drop those two once such extensions are gone.
-// shortcut: every index file is listed next to its directory key, as pre-3.2.0 extensions resolve "/"
-// through "/index.html"; when the two legacy fields go, add a config switch to list the directory key only.
+// A schema 1 manifest (spec manifest.md): directory keys and fallback_hashes, no app, default_index or
+// default_fallback, whatever schema the enrollment has. Extensions from 3.2.0 read it; 3.3.0 hashes it under JCS.
 export function buildManifest(config: ManifestConfig, scan: DirectoryScanResult, timestamp?: string): ManifestContent {
   const files = Object.fromEntries(scan.files);
   const suffix = `/${config.default_index}`;
@@ -186,13 +192,13 @@ export function buildManifest(config: ManifestConfig, scan: DirectoryScanResult,
   const fallbacks = config.fallbacks.filter((p) => files[p]); // the missing ones are reported below
   const fallback_hashes = fallbacks.map((p) => files[p]);
   const manifest: ManifestContent = {
-    app: config.app,
+    manifest_schema: 1,
+    ...(config.source !== undefined ? { source: config.source } : {}),
+    ...(config.artifact !== undefined ? { artifact: config.artifact } : {}),
     version: config.version,
     default_csp: config.default_csp,
     files: sortedEntries(files),
     ...(fallback_hashes.length ? { fallback_hashes } : {}),
-    default_index: config.default_index,
-    ...(fallbacks.length ? { default_fallback: fallbacks[0] } : {}),
     wasm: Array.from(new Set([...config.wasm, ...scan.wasm])).sort(),
     extra_csp: sortedEntries(config.extra_csp),
     ...(timestamp ? { timestamp } : {}),
@@ -233,6 +239,16 @@ export function effectiveManifest(manifest: ManifestContent): ManifestContent {
   return { ...manifest, files, fallback_hashes };
 }
 
+// Schema 0 -> 1 (spec manifest.md): the legacy fields become directory keys and fallback_hashes, app goes, and the
+// version must already be orderable. Changes the signed bytes, so only for a manifest not yet signed.
+export function migrateManifest(manifest: ManifestContent): ManifestContent {
+  if (hasSchema(manifest)) return manifest;
+  const { app: _app, default_index: _index, default_fallback: _fallback, ...rest } = effectiveManifest(manifest);
+  const migrated: ManifestContent = { manifest_schema: 1, ...rest };
+  validateManifestContent(migrated, "manifest");
+  return migrated;
+}
+
 function parseManifestSignatures(value: unknown): ManifestSignatures | undefined {
   if (value === undefined || value === null) {
     return undefined;
@@ -268,12 +284,13 @@ export function parseManifestDocumentObject(parsed: unknown): ManifestDocument {
 export const loadManifestDocument = async (manifestPath: string): Promise<ManifestDocument> =>
   parseManifestDocumentObject(await readJson(manifestPath, "manifest"));
 
+// JCS from manifest_schema 1, OLPC for manifests that predate it (spec server.md section 1.0), as the extension hashes them.
 export function canonicalizeManifestBody(document: ManifestDocument): string {
-  const canonical = canonicalize(document.manifest);
-  if (canonical === null) {
-    throw invalid("manifest.manifest must contain only strings, integers, booleans, null, arrays and objects");
+  try {
+    return canonicalForm(document.manifest);
+  } catch (err) {
+    throw invalid(`manifest.manifest must contain only strings, integers, booleans, null, arrays and objects: ${causeOf(err)}`);
   }
-  return canonical;
 }
 
 export const manifestHash = (document: ManifestDocument): Buffer => sha256(canonicalizeManifestBody(document));
