@@ -7,7 +7,6 @@
   ],
   "threshold": 2,
   "max_age": 31449600,
-  "cas_url": "https://cas.example.org/",
   "logs": {
     "RkSvKr1A9IlaADvKNQ-dWRKrMBpJx38T5bbZBcIKX-Y": "https://test.sigsum.org/barreleye"
   }
