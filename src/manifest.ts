@@ -10,6 +10,9 @@ export type ManifestContent = Manifest;
 // What webcat.config.json holds: fallbacks are paths here and hashes in the manifest. app is accepted and ignored.
 export type ManifestConfig = Omit<ManifestContent, "files" | "timestamp" | "version" | "manifest_schema" | "default_index" | "default_fallback" | "fallback_hashes"> & {
   version: string;
+  directory?: string; // where the built site lives (CLI-only, never in the manifest)
+  origin?: string; // https origin of the site (CLI-only): release asks it which release is served, and inherits that archive
+  clean_urls?: boolean; // the host serves /page.html at /page too (Vercel, Netlify, Cloudflare Pages): list both
   default_index: string;
   fallbacks: string[];
 };
@@ -109,11 +112,14 @@ export async function loadManifestConfig(configPath: string): Promise<ManifestCo
   c.default_index ??= "index.html";
   // default_fallback is the pre-3.2.0 spelling of a single fallback (#263).
   const fallbacks = c.fallbacks ?? (c.default_fallback === undefined ? [`/${String(c.default_index).replace(/^\/+/, "")}`] : [c.default_fallback]);
+  const optional = (key: string): string | undefined => (c[key] === undefined ? undefined : str(key));
   validateAll([
-    ...["version", "default_csp", "default_index"].map((key) => () => str(key)),
-    ...["source", "artifact"].map((key) => () => {
-      if (c[key] !== undefined) str(key);
-    }),
+    ...["default_csp", "default_index"].map((key) => () => str(key)),
+    () => str("version"),
+    ...["source", "artifact", "directory", "origin"].map((key) => () => optional(key)),
+    () => {
+      if (c.clean_urls !== undefined && typeof c.clean_urls !== "boolean") throw invalid("config.clean_urls must be true or false");
+    },
     () => {
       if (!Array.isArray(fallbacks) || !fallbacks.every((f) => typeof f === "string" && f.startsWith("/"))) {
         throw invalid("config.fallbacks must be an array of '/'-prefixed paths");
@@ -135,6 +141,9 @@ export async function loadManifestConfig(configPath: string): Promise<ManifestCo
     ...(c.source !== undefined ? { source: str("source") } : {}),
     ...(c.artifact !== undefined ? { artifact: str("artifact") } : {}),
     version: str("version"),
+    ...(c.directory !== undefined ? { directory: str("directory") } : {}),
+    ...(c.origin !== undefined ? { origin: str("origin") } : {}),
+    ...(c.clean_urls ? { clean_urls: true } : {}),
     default_csp: str("default_csp"),
     default_index: str("default_index").replace(/^\/+/, ""), // appended to directory paths
     fallbacks: fallbacks as string[],
@@ -191,6 +200,9 @@ export function buildManifest(config: ManifestConfig, scan: DirectoryScanResult,
   const suffix = `/${config.default_index}`;
   for (const p of Object.keys(files)) {
     if (p.endsWith(suffix)) files[p.slice(0, 1 - suffix.length)] ??= files[p];
+  }
+  if (config.clean_urls) {
+    for (const p of Object.keys(files)) if (p.endsWith(".html") && !p.endsWith(`/${config.default_index}`)) files[p.slice(0, -5)] ??= files[p];
   }
   const fallbacks = config.fallbacks.filter((p) => files[p]); // the missing ones are reported below
   const fallback_hashes = fallbacks.map((p) => files[p]);

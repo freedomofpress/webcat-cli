@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
-import { buildEnrollmentObject, loadEnrollment, parseEnrollmentObject, parseSignerKey } from "../src/enrollment";
+import { buildEnrollmentObject, loadEnrollment, migrateEnrollment, parseEnrollmentObject, parseSignerKey } from "../src/enrollment";
 import { loadBundleDocument } from "../src/bundle";
 import { SIGSUM_TEST_POLICY } from "../src/init";
 import { sigsumEnrollmentFromPolicy } from "../src/sigsum";
@@ -22,6 +22,12 @@ import {
   toBase64Url,
   validateMaxAge,
 } from "../src/utils";
+
+// The history fixtures reuse the example signatures over other files; the inherit test steers the verifier.
+vi.mock("../src/bundle", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../src/bundle")>();
+  return { ...real, verifyBundle: vi.fn(real.verifyBundle) };
+});
 
 describe("key parsing", () => {
   it("decodes hex and base64url strings", () => {
@@ -293,6 +299,8 @@ describe("manifest configuration", () => {
     expect(Object.keys(built.files)).toEqual(["/", "/404.html", "/docs/", "/docs/index.html", "/index.html"]);
     expect(built.files["/"]).toBe(hash);
     expect(built.fallback_hashes).toEqual([scan.files.get("/404.html")]);
+    // clean_urls: the host serves /404.html at /404 too, so both are listed; index files only get their directory key.
+    expect(Object.keys(buildManifest({ ...config, clean_urls: true }, scan).files)).toEqual(["/", "/404", "/404.html", "/docs/", "/docs/index.html", "/index.html"]);
     expect([built.manifest_schema, built.app, built.default_index, built.default_fallback]).toEqual([1, undefined, undefined, undefined]);
     expect(buildManifest({ ...config, fallbacks: [] }, scan).fallback_hashes).toBeUndefined();
     expect(buildManifest({ ...config, source: "https://github.com/o/r", artifact: "https://x/${version}.tgz" }, scan)).toMatchObject({ source: "https://github.com/o/r", artifact: "https://x/${version}.tgz" });
@@ -742,13 +750,105 @@ describe("history", () => {
     const old = path.join(repo, "old");
     await publishBundle(old, enrollment, framed);
     expect(await checkHistory(old)).toEqual([]);
+    const { dropExpiredPrevious } = await import("../src/history");
+    // bundle-prev.json stays while clients can still accept it, and goes once it has expired.
+    const { verifyBundle } = await import("../src/bundle");
+    const { WebcatError, WebcatErrorCode } = await import("@freedomofpress/webcat/webcat/interfaces/errors");
+    expect(await dropExpiredPrevious(dir)).toBe(false);
+    vi.mocked(verifyBundle).mockResolvedValueOnce(new WebcatError(WebcatErrorCode.Manifest.EXPIRED));
+    expect(await dropExpiredPrevious(dir)).toBe(true);
+    expect(await readFile(path.join(dir, "bundle-prev.json"), "utf8").catch(() => "gone")).toBe("gone");
+    expect(await dropExpiredPrevious(dir)).toBe(false);
+    expect(await checkHistory(dir)).toEqual([]);
     // An edited hash-named file no longer hashes to its name; a deleted one leaves a pointer with nothing behind it.
     await writeFile(path.join(dir, enrollmentFileName(enrollment)), JSON.stringify({ ...enrollment, max_age: 5 }));
     await rm(path.join(dir, manifestFileName(enrollment, document)));
     const problems = await checkHistory(dir);
     expect(problems.join("\n")).toMatch(/content hashes to .* not to its name/);
-    expect(problems.join("\n")).toMatch(/bundle-prev\.json: its manifest has no manifest\./);
+    expect(problems.join("\n")).toMatch(/bundle\.json: its manifest has no manifest\./);
     await rm(repo, { recursive: true, force: true });
+  });
+
+  it("inherits the previous release's history from its archive after checking it, found through the served bundle", async () => {
+    const { archiveRelease, checkHistory, enrollmentFileName, inheritHistory, manifestFileName, publishBundle, publishEnrollment, servedRelease, takeServedEnrollment, tar } = await import("../src/history");
+    const { createServer } = await import("node:http");
+    const { execFileSync } = await import("node:child_process");
+    const { verifyBundle } = await import("../src/bundle");
+    const { WebcatError, WebcatErrorCode } = await import("@freedomofpress/webcat/webcat/interfaces/errors");
+    const verify = vi.mocked(verifyBundle);
+    verify.mockResolvedValue(2_000_000_000); // the fixture's signatures are over other files; signed as far as this test goes
+    const archives = await mkdtemp(path.join(tmpdir(), "webcat-archives-"));
+    const server = createServer(async (req, res) => {
+      try {
+        res.end(await readFile(path.join(archives, decodeURIComponent(req.url ?? "/"))));
+      } catch {
+        res.statusCode = 404;
+        res.end();
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const bundle = JSON.parse(await readFile("examples/bundle.json", "utf8"));
+    const enrollment = parseEnrollmentObject(bundle.enrollment, { legacy: true });
+    const content = "<h1>release 1</h1>";
+    const files = { "/index.html": toBase64Url(createHash("sha256").update(content).digest()) };
+    const document = { manifest: { ...bundle.manifest, files, artifact: `${base}/site-\${version}.tgz` }, signatures: bundle.signatures };
+    // Release 1 as deployed: the web root with the well-known directory inside, archived the way release does.
+    const repo = await mkdtemp(path.join(tmpdir(), "webcat-prev-"));
+    const site = path.join(repo, "dist");
+    await mkdir(site);
+    await writeFile(path.join(site, "index.html"), content);
+    const wellKnown = path.join(repo, ".well-known/webcat");
+    await publishEnrollment(wellKnown, enrollment);
+    await publishBundle(wellKnown, enrollment, document);
+    await archiveRelease(path.join(archives, "site-1.0.0.tgz"), site, wellKnown);
+    expect(execFileSync("tar", ["-tzf", path.join(archives, "site-1.0.0.tgz")], { encoding: "utf8" })).toMatch(/^\.\/index\.html$/m);
+    expect(execFileSync("tar", ["-tzf", path.join(archives, "site-1.0.0.tgz")], { encoding: "utf8" })).toMatch(/^\.well-known\/webcat\/bundle\.json$/m);
+    await writeFile(path.join(site, "index.html"), "<h1>tampered</h1>");
+    await archiveRelease(path.join(archives, "bad.tgz"), site, wellKnown);
+    // The deployed site itself: its bundle says which release it serves and where that release's archive is.
+    await mkdir(path.join(archives, ".well-known"));
+    execFileSync("cp", ["-R", wellKnown, path.join(archives, ".well-known/webcat")]);
+    try {
+      expect(await servedRelease(base)).toEqual({ version: "1.0.0", archiveUrl: `${base}/site-1.0.0.tgz` });
+      expect(await servedRelease(`${base}/nowhere/`)).toBeNull();
+      const next = path.join(await mkdtemp(path.join(tmpdir(), "webcat-next-")), ".well-known/webcat");
+      const written = await inheritHistory(next, (await servedRelease(base))!.archiveUrl!);
+      expect(written.map((f) => path.basename(f)).sort()).toEqual([enrollmentFileName(enrollment), manifestFileName(enrollment, document), "bundle.json", "enrollment.json"].sort());
+      expect(await checkHistory(next)).toEqual([]);
+      // Inheriting again only refreshes the pointer; hash-named files are already there.
+      expect((await inheritHistory(next, `${base}/site-1.0.0.tgz`)).map((f) => path.basename(f))).toEqual(["bundle.json"]);
+      // A bundle the extension would reject is not inherited; one that merely expired since is history as usual.
+      verify.mockResolvedValueOnce(new WebcatError(WebcatErrorCode.Manifest.VERIFY_FAILED));
+      await expect(inheritHistory(next, `${base}/site-1.0.0.tgz`)).rejects.toThrow(/bundle\.json does not verify under its own enrollment/);
+      verify.mockResolvedValueOnce(new WebcatError(WebcatErrorCode.Manifest.EXPIRED));
+      expect((await inheritHistory(next, `${base}/site-1.0.0.tgz`)).map((f) => path.basename(f))).toEqual(["bundle.json"]);
+      // A migrated enrollment published on top: enrollment.json follows the bundle, the inherited bundle becomes bundle-prev.
+      const published = await publishBundle(next, migrateEnrollment(enrollment), document);
+      expect(published.map((f) => path.basename(f))).toEqual(expect.arrayContaining(["enrollment.json", "bundle-prev.json", "bundle.json"]));
+      expect(JSON.parse(await readFile(path.join(next, "enrollment.json"), "utf8")).enrollment_schema).toBe(1);
+      expect(await checkHistory(next)).toEqual([]);
+      // The enrollment pointer: the site's when the working tree has none, the working tree's own otherwise.
+      const bare = path.join(await mkdtemp(path.join(tmpdir(), "webcat-bare-")), ".well-known/webcat");
+      expect(await takeServedEnrollment(bare, base)).toBe(true);
+      expect(JSON.parse(await readFile(path.join(bare, "enrollment.json"), "utf8"))).toEqual(JSON.parse(JSON.stringify(enrollment)));
+      await writeFile(path.join(bare, "enrollment.json"), "{\"own\":true}\n");
+      expect(await takeServedEnrollment(bare, base)).toBe(false);
+      expect((await inheritHistory(bare, `${base}/site-1.0.0.tgz`)).map((f) => path.basename(f))).not.toContain("enrollment.json");
+      expect(await readFile(path.join(bare, "enrollment.json"), "utf8")).toBe("{\"own\":true}\n");
+      expect(await takeServedEnrollment(bare, `${base}/nowhere`)).toBe(false); // nothing served: nothing taken
+      // An archive whose files do not match the manifest it ships is refused; so are a missing one and one with a symlink.
+      await expect(inheritHistory(next, `${base}/bad.tgz`)).rejects.toThrow(/does not hash as the manifest/);
+      await expect(inheritHistory(next, `${base}/missing.tgz`)).rejects.toThrow(/HTTP 404/);
+      execFileSync("ln", ["-s", "/etc", path.join(site, "escape")]);
+      await archiveRelease(path.join(archives, "link.tgz"), site, wellKnown);
+      await expect(inheritHistory(next, `${base}/link.tgz`)).rejects.toThrow(/refusing to extract \.\/escape/);
+      // tar is the same runner release uses for both directions.
+      await expect(tar(["-tzf", path.join(archives, "nope.tgz")])).rejects.toThrow(/failed to run tar/);
+    } finally {
+      server.close();
+      verify.mockReset(); // back to the real verifier
+    }
   });
 });
 

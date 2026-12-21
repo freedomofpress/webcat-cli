@@ -102,11 +102,9 @@ jobs:
           node-version: 22
       - run: npm ci && npm run build                      # produces dist/
       - run: npm install -g @freedomofpress/webcat-cli
-      - run: webcat manifest generate --type sigstore -d dist -o manifest.json
-      - run: webcat manifest sign --type sigstore -o manifest.signed.json
-      - run: webcat bundle create -o dist/.well-known/webcat/bundle.json
-      - run: cp .well-known/webcat/enrollment.json dist/.well-known/webcat/
-      # deploy dist/ as usual; keep the previous bundle.json as bundle-prev.json across enrollment changes
+      - run: webcat release --type sigstore                 # generate, sign, bundle; directory and origin from webcat.config.json
+      - run: cp -R .well-known dist/
+      # deploy dist/ as usual, and upload the release archive where `artifact` points if the config sets it
 ```
 
 `manifest sign` checks the enrollment before requesting a certificate and fails the job with
@@ -245,17 +243,19 @@ Enrollments and manifests gained a schema field (spec server.md and manifest.md)
 accepts both generations; a later release will set a minimum and reject the old one. There is
 nothing to run on purpose: the commands a release already goes through migrate as they go.
 
-1. In `webcat.config.json`: drop `app`; `version` must be a dotted numeric version the extension can
+1. In `webcat.config.json`: drop `app`; add `directory`, `origin` (the site's https origin) and,
+   for auditable releases, `artifact`; `version` must be a dotted numeric version the extension can
    order (`1.4.0`, `2026.12.6`), not a commit hash.
 2. Fix the policy if `csp hint` rejects it; extension 3.3.0 requires a `sandbox` directive on a
    policy that can frame another origin.
-3. Generate, sign and bundle as usual, then deploy and run `webcat enrollment submit <domain>`:
-   the enrollment hash changed, and the chain must record it.
+3. Run `webcat release` (or generate, sign and bundle as before), then deploy and run
+   `webcat enrollment submit <domain>`: the enrollment hash changed, and the chain must record it.
+   The first release starts the history: a site made by the old CLI serves no archive to inherit.
 
 - `manifest generate` writes schema 1 from the same `webcat.config.json`; `manifest sign`
   migrates an unsigned schema 0 manifest before signing. Either verifies under the existing
   enrollment, old or new.
-- `bundle create` writes the enrollment as schema 1 (no `cas_url`). Nothing signatures depend on
+- `bundle create` (and so `release`) writes the enrollment as schema 1 (no `cas_url`). Nothing signatures depend on
   changes, so the signed manifest keeps verifying and no re-signing is needed. The hash does
   change: keep serving the previous bundle as `bundle-prev.json` until the chain records the
   new hash.
@@ -430,7 +430,7 @@ hash-named manifest file, each fallback under `hashes/`, and the previous bundle
 webcat bundle create -e examples/enrollment.json -m examples/manifest.json -o bundle.json
 ```
 
-### History
+### History and releases
 
 `.well-known/webcat/` is the site's append-only history and the directory auditors read
 ([spec, server.md section 1](https://github.com/freedomofpress/webcat-spec)). The CLI writes
@@ -438,10 +438,30 @@ into it and never rewrites a hash-named file:
 
 | File | Written by |
 |------|-----------|
-| `enrollment.json`, `enrollment.<hash>.json` | `init`, `enrollment create -o` |
+| `enrollment.json`, `enrollment.<hash>.json` | `init`, `enrollment create -o`; `release` takes `enrollment.json` from the site when the working tree has none |
 | `bundle.json`, `manifest.sigsum.<checksum>.json` or `manifest.sigstore.<hash>.json` | `bundle create` |
-| `bundle-prev.json` | `bundle create`, when the enrollment changed since the previous bundle; keep serving it until the chain has promoted the new enrollment and clients have caught up |
-| `hashes/<hash>` | `bundle create`, one per `fallback_hashes` entry, copied from the built site (`-d`) |
+| `bundle-prev.json` | `bundle create`, when the enrollment changed since the previous bundle; `release` removes it once it has expired, when no client can accept it any more |
+| `hashes/<hash>` | `bundle create`, one per `fallback_hashes` entry, copied from the built site (`-d`, or `directory` in the config) |
+
+`release` does a whole release in one step: `manifest generate`, `manifest sign` (once per `-k`
+for Sigsum, or `--type sigstore`), `bundle create`, and the release archive when the config has
+`artifact`:
+
+```sh
+webcat release -k keys/key1          # config.version, built into config.directory
+webcat release --type sigstore       # from CI, with the enrolled identity
+```
+
+The history travels with the releases, not with git. The archive `release` writes, the one the
+`artifact` URL serves for the version, is the web root with `.well-known/webcat/` inside. The
+next `release` asks the site which release it serves (the `version` and `artifact` in the signed
+manifest of `<origin>/.well-known/webcat/bundle.json`), downloads that archive, checks every file
+in it against the manifest it ships and every hash-named file against its name, and only then
+copies the directory in and adds the new release on top. Each release thereby proves the served
+one was what it claimed before building on it, and a single archive carries the whole history. A
+missing or mismatching archive stops the release; `--no-history` overrides, and loses everything
+before this release for every later one. A site serving no release, or one without `artifact`,
+starts the history. `history inherit <archive-url or origin>` does the same step on its own.
 
 `history check` verifies that every hash-named file hashes to its name, that the current pointers
 match them, and that every fallback the manifest lists is under `hashes/`; exit 1 otherwise:
@@ -527,7 +547,10 @@ or a JSON equivalent) matching the schema below:
 | Field | Type | Description |
 | --- | --- | --- |
 | `source` | string | Optional. Git repository URL the site is built from; `version` should be a tag there. Auditors rebuild from it. |
-| `artifact` | string | Optional. Release archive URL template containing `${version}`; auditors fetch it. |
+| `artifact` | string | Optional. Release archive URL template containing `${version}`; `release` writes the archive, auditors and the next release fetch it. |
+| `directory` | string | Optional. Where the build writes the site; `release` and `bundle create` read it. |
+| `origin` | string | Optional. The site's https origin; `release` inherits the history from the archive of the release it serves. |
+| `clean_urls` | boolean | Optional. The host serves `/page.html` at `/page` too (Vercel, Netlify, Cloudflare Pages): both are listed. |
 | `version` | string | Version of this release. Semantic versioning is recommended; what is required is what the extension can order for rollback protection: a leading `v`, dot-separated numbers, optional pre-release and build suffixes (`1.4.0`, `v0.4`, `2026.12.6+38e8bed`). A commit hash is refused. |
 | `app` | string | Deprecated and ignored: manifests no longer carry it. |
 | `default_csp` | string | Base Content-Security-Policy applied to all assets. |
