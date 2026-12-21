@@ -1,11 +1,14 @@
 #!/usr/bin/env node
+import { spawn } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { hasSchema } from "@freedomofpress/webcat/webcat/canonicalize";
 import { Command, CommanderError, Option } from "commander";
 import { WebcatError, WebcatErrorCode } from "@freedomofpress/webcat/webcat/interfaces/errors";
 import { validateCSP } from "@freedomofpress/webcat/webcat/validators";
 import { type Enrollment, EnrollmentTypes, buildEnrollmentObject, canonicalizeEnrollment, loadEnrollment, migrateEnrollment } from "./enrollment.js";
-import { WELL_KNOWN_DIR, checkHistory, enrollmentFileName, publishBundle, writeOnce } from "./history.js";
+import { WELL_KNOWN_DIR, archiveRelease, checkHistory, dropExpiredPrevious, enrollmentFileName, inheritHistory, publishBundle, servedRelease, takeServedEnrollment, writeOnce } from "./history.js";
 import {
   ManifestDocument,
   buildManifest,
@@ -124,6 +127,7 @@ program
   .option("--origin <url>", "Site origin, e.g. https://example.org")
   .option("--keep-rekor-v1", `Keep ${DEFAULT_REKOR_URL} (Rekor v1) in the Sigstore trusted root instead of distrusting it`)
   .option("--app-version <string>", "Version string for this release (default: 1.0.0)")
+  .option("--directory <path>", "Directory the build writes the site into (default: dist)")
   .addOption(typeOption("Enrollment"))
   .option("--csp <policy>", `Content Security Policy; presets: ${Object.keys(CSP_PRESETS).join(", ")}`)
   .option("--max-age <seconds>", "How long a signed manifest stays valid", String(DEFAULT_MAX_AGE))
@@ -640,7 +644,7 @@ program
   .description("Publish a signed manifest: bundle.json and the hash-named manifest file into the well-known directory, fallbacks under hashes/, the previous bundle kept when the enrollment changed")
   .option("-e, --enrollment <path>", "Enrollment JSON file", `${WELL_KNOWN_DIR}/enrollment.json`)
   .option("-m, --manifest <path>", "Signed manifest JSON file", "manifest.signed.json")
-  .option("-d, --directory <path>", "Built site directory, to publish the manifest's fallback documents under hashes/")
+  .option("-d, --directory <path>", "Built site directory, to publish the manifest's fallback documents under hashes/ (default: directory in webcat.config.json)")
   .option("--well-known <path>", "Directory to publish into", WELL_KNOWN_DIR)
   .option("-o, --output <path>", "Only write the bundle to this file (no history files)")
   .action(async (options) => {
@@ -652,16 +656,100 @@ program
       await writeOutput(options.output, JSON.stringify({ enrollment, manifest: document.manifest, signatures: document.signatures }, null, 2));
       return;
     }
-    const written = await publishBundle(options.wellKnown, enrollment, document, options.directory);
+    const siteDirectory: string | undefined = options.directory ?? (await loadManifestConfig("webcat.config.json").then((c) => c.directory, () => undefined));
+    const written = await publishBundle(options.wellKnown, enrollment, document, siteDirectory);
     written.forEach((f) => log(`wrote ${f}`));
+  });
+
+// ---------------------------------------------------------------------------
+// release
+
+// One step for the common case: the config knows the version and the build directory.
+// Runs the granular commands as subprocesses so every flag and exit code behaves exactly as documented.
+program
+  .command("release")
+  .description("Release config.version: generate, sign and bundle the manifest, inherit the history from the archive of the release the site serves, write the new archive")
+  .option("-c, --config <path>", "Manifest config JSON file", "webcat.config.json")
+  .option("-d, --directory <path>", "Directory with the built site (default: config.directory)")
+  .option("--exclude <path>", "Exclude a file or directory from the manifest (repeatable)", collect)
+  .addOption(typeOption("Signature"))
+  .option("-k, --key <path>", "Sigsum signing key, repeatable up to the threshold (private key, or .pub held in ssh-agent)", collect)
+  .option("--token-signing-key <path>", "Rate-limit token key for production Sigsum logs")
+  .option("--token-domain <domain>", "Domain for Sigsum rate limiting")
+  .option("--oidc-token <value>", "Explicit OIDC token for Sigstore signing")
+  .option("--interactive", "OIDC device flow for Sigstore signing")
+  .option("--no-history", "Do not inherit the well-known directory from the served release's archive")
+  .action(async (options) => {
+    const config = await loadManifestConfig(options.config);
+    const directory = options.directory ?? config.directory;
+    if (!directory) throw invalid("--directory is required (or set directory in webcat.config.json)");
+    if (options.type === "sigsum") requireOption(options.key, "--key", "a sigsum release");
+    const archive = config.artifact ? path.basename(config.artifact.replace(/\$\{version\}/g, config.version)) : undefined;
+    const run = (...args: string[]) =>
+      new Promise<void>((resolve, reject) => {
+        const child = spawn(process.execPath, [...process.execArgv, process.argv[1], ...args], { stdio: "inherit" });
+        child.on("exit", (code) => (code === 0 ? resolve() : reject(new CliError(`release stopped at: webcat ${args.join(" ")}`, code === 3 ? 3 : 2))));
+      });
+    if (config.origin && (await takeServedEnrollment(WELL_KNOWN_DIR, config.origin))) log(`Took ${WELL_KNOWN_DIR}/enrollment.json from ${config.origin}: none in the working tree`);
+    // The history up to now travels in the archive of the release the site serves; this release adds its own files on top.
+    // Before anything is signed, so a missing archive costs no log submission.
+    if (options.history) {
+      const served = config.origin ? await servedRelease(config.origin) : null;
+      if (served?.archiveUrl) {
+        const inherited = await inheritHistory(WELL_KNOWN_DIR, served.archiveUrl).catch((err) => {
+          throw new CliError(`${causeOf(err)}; the archive of release ${served.version} must stay available (spec auditing.md section 4), or pass --no-history to start the history over`, err instanceof CliError ? err.exitCode : 3);
+        });
+        log(`Inherited ${inherited.length} history file${inherited.length === 1 ? "" : "s"} from release ${served.version} (${served.archiveUrl})`);
+      } else {
+        log(`${config.origin ? `${config.origin} serves ${served ? "a release without an archive" : "no release"}` : "No origin in the config"}: this release starts the history`);
+      }
+    }
+    if (await dropExpiredPrevious(WELL_KNOWN_DIR)) log(`removed ${WELL_KNOWN_DIR}/bundle-prev.json: expired, no client can accept it any more`);
+    const work = await mkdtemp(path.join(tmpdir(), "webcat-release-"));
+    const unsigned = path.join(work, "manifest.json");
+    const signed = path.join(work, "manifest.signed.json");
+    const exclude = (options.exclude ?? []).flatMap((p: string) => ["--exclude", p]);
+    await run("manifest", "generate", "--type", options.type, "-c", options.config, "-d", directory, "-o", unsigned, ...exclude);
+    if (options.type === "sigsum") {
+      let input = unsigned;
+      for (const key of options.key as string[]) {
+        const token = options.tokenSigningKey && options.tokenDomain ? ["--token-signing-key", options.tokenSigningKey, "--token-domain", options.tokenDomain] : [];
+        await run("manifest", "sign", "-i", input, "-k", key, ...token, "-o", signed);
+        input = signed;
+      }
+    } else {
+      const auth = options.oidcToken ? ["--oidc-token", options.oidcToken] : options.interactive ? ["--interactive"] : [];
+      await run("manifest", "sign", "--type", "sigstore", "-i", unsigned, ...auth, "-o", signed);
+    }
+    await run("bundle", "create", "-m", signed, "-d", directory);
+    if (archive) {
+      await archiveRelease(archive, directory, WELL_KNOWN_DIR);
+      log(`wrote ${archive}; publish it where ${config.artifact} resolves for version ${config.version}`);
+    }
+    await rm(work, { recursive: true, force: true });
+    log(`Released ${config.version}. Left to do: ${archive ? `upload ${archive}, ` : ""}deploy ${directory} with ${WELL_KNOWN_DIR}/ in the web root`);
   });
 
 // ---------------------------------------------------------------------------
 // history
 
-program
-  .command("history")
-  .description("The well-known directory as an append-only ledger")
+const history = program.command("history").description("The well-known directory as an append-only ledger");
+history
+  .command("inherit")
+  .description("Copy the well-known directory out of a release archive after checking it against the manifest it ships; given the site's origin, the archive of the release it serves (release does this)")
+  .argument("<source>", "A release archive URL, or the site's https origin")
+  .option("--well-known <path>", "Directory to write into", WELL_KNOWN_DIR)
+  .action(async (source: string, options) => {
+    let archiveUrl = source;
+    if (/^https?:\/\/[^/]+\/?$/.test(source)) {
+      const served = await servedRelease(source);
+      if (!served?.archiveUrl) throw external(`${source} serves ${served ? "a release without an archive" : "no release"}; nothing to inherit`);
+      archiveUrl = served.archiveUrl;
+    }
+    const written = await inheritHistory(options.wellKnown, archiveUrl);
+    written.forEach((f) => log(`wrote ${f}`));
+  });
+history
   .command("check")
   .description("Check that every hash-named file hashes to its name, the current pointers match them, and every listed fallback is under hashes/ (exit 1 on problems)")
   .option("--well-known <path>", "Directory to check", WELL_KNOWN_DIR)
