@@ -87,10 +87,11 @@ webcat init --type sigstore \
 ```
 
 `init` also asks where each release archive will live (`artifact`); for a GitHub `source` it
-suggests the release assets. Then a pushed tag is a release. This workflow is the one
-tested against a live repository: it builds the site, signs with the job's own identity,
-publishes the archive to the GitHub release and deploys the site with `.well-known/webcat/` to
-GitHub Pages. Adapt the last two steps to your host.
+suggests the release assets. Then a pushed tag is a release. The host must send the manifest's
+CSP as a header on every response, byte for byte, which rules out GitHub Pages; Cloudflare
+Pages and Vercel take the header from a file in the deployed directory, written here from
+`webcat.config.json` so it cannot drift from what is signed. The release part of this workflow
+is the one tested against a live repository; keep one of the two deploy steps.
 
 ```yaml
 name: release
@@ -100,7 +101,6 @@ on:
 permissions:
   contents: write   # the release asset
   id-token: write   # the Sigstore identity
-  pages: write      # the deploy
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -119,22 +119,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" "site-$GITHUB_REF_NAME.tgz" --title "$GITHUB_REF_NAME" --notes ""
       - run: cp -r .well-known dist/                     # the web root carries the history
-      - uses: actions/upload-pages-artifact@v3
+
+      # Cloudflare Pages: the CSP from the config as a _headers rule, then wrangler.
+      - run: node -p '"/*\n  Content-Security-Policy: " + require("./webcat.config.json").default_csp' > dist/_headers
+      - uses: cloudflare/wrangler-action@v4
         with:
-          path: dist
-  deploy:
-    needs: release
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-    steps:
-      - uses: actions/deploy-pages@v4
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy dist --project-name=example
+
+      # Vercel: the CSP from the config in vercel.json, then the CLI deploys the directory as it is.
+      - run: node -e 'const c=require("./webcat.config.json");require("fs").writeFileSync("dist/vercel.json",JSON.stringify({cleanUrls:!!c.clean_urls,headers:[{source:"/(.*)",headers:[{key:"Content-Security-Policy",value:c.default_csp}]}]}))'
+      - run: npx vercel deploy dist --prod --yes --token "${{ secrets.VERCEL_TOKEN }}" --scope "${{ secrets.VERCEL_TEAM }}" --project example
 ```
 
-Two settings on the repository: Pages with source "GitHub Actions", and a deployment tag rule
-`v*` on the `github-pages` environment, which by default only lets the default branch deploy.
-The version check at the top is the operator's guard: `release` signs whatever `version` the
-config says.
+`_headers` and `vercel.json` are read by the host and never served; written after `release`,
+they are not in the manifest either. On Vercel set `clean_urls: true` in the config, since the host
+serves `/page.html` at `/page` too. The version check at the top is the operator's guard:
+`release` signs whatever `version` the config says. Check the result with
+`webcat site check example.org`, which fetches every path and compares the header with the
+manifest.
 
 `manifest sign` checks the enrollment before requesting a certificate and fails the job with
 exit 2 if the enrollment's pinned trusted root can no longer verify new signatures. When that
