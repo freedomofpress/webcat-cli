@@ -52,6 +52,8 @@ export interface InitOptions {
   issuer?: string;
   keepRekorV1?: boolean; // leave rekor.sigstore.dev in the Sigstore trusted root
   directory?: string; // where the built site lives
+  source?: string; // git repository the site is built from
+  artifact?: string; // URL template of each release archive, with ${version}
   dir: string;
 }
 
@@ -109,7 +111,7 @@ async function answers(options: InitOptions): Promise<Required<Pick<InitOptions,
     for (;;) {
       const reply = (await rl.question(fallback ? `${flag} [${fallback}]: ` : `${flag}: `)).trim() || fallback || "";
       try {
-        if (!reply) throw invalid(`${flag} is required`);
+        if (!reply && fallback !== "") throw invalid(`${flag} is required`); // an empty default makes the answer optional
         await validate?.(reply);
         stdout.write("\n");
         return reply;
@@ -130,6 +132,10 @@ async function answers(options: InitOptions): Promise<Required<Pick<InitOptions,
     const origin = options.origin ?? (await ask("origin", "What is the public URL of your site? Give the origin, in the form https://example.org", undefined, httpsOrigin));
     const version = options.version ?? (await ask("app-version", "Which version of your site are you publishing?", "1.0.0"));
     const directory = options.directory ?? (await ask("directory", "Which directory does your build write the site into?", "dist"));
+    const source = options.source ?? (await ask("source", "Which git repository is the site built from? Auditors rebuild from it. Empty to skip", ""));
+    // GitHub releases are where the archive usually goes; ${version} is replaced by release.
+    const guess = /^https:\/\/github\.com\/[^/]+\/[^/]+$/.test(source) ? `${source}/releases/download/\${version}/site-\${version}.tgz` : "";
+    const artifact = options.artifact ?? (await ask("artifact", "Where will each release archive be published? A URL with ${version} in it; the next release inherits the history from it. Empty to skip", guess));
     const type = (options.type ??
       (await choose("type", "Which signing mechanism do you want to use?", [["sigsum", "you hold the signing keys"], ["sigstore", "sign from CI with an OIDC identity"]], "sigsum"))) as "sigsum" | "sigstore";
     let csp = options.csp;
@@ -156,10 +162,10 @@ async function answers(options: InitOptions): Promise<Required<Pick<InitOptions,
       }
       rest.threshold ??= await ask("threshold", "How many of those signatures must a manifest carry?", "1", atMost("threshold", rest.signer?.length || Number(rest.keys)));
     } else {
-      rest.identity ??= await ask("identity", "Which identity signs your releases? An email, or a GitHub workflow URL such as https://github.com/acme/repo/.github/workflows/release.yml@refs/heads/main");
+      rest.identity ??= await ask("identity", "Which identity signs your releases? An email, or for releases from tags a prefix such as ^https://github.com/acme/repo/.github/workflows/release.yml@refs/tags/ (a leading ^ matches any tag)");
       rest.issuer ??= await ask("issuer", "Which OIDC issuer vouches for that identity?", "https://token.actions.githubusercontent.com", httpsUrl("issuer"));
     }
-    return { ...rest, origin, version, type, csp, maxAge, directory };
+    return { ...rest, origin, version, type, csp, maxAge, directory, source, artifact };
   } finally {
     rl?.close();
   }
@@ -215,7 +221,18 @@ export async function runInit(options: InitOptions): Promise<void> {
           maxAge: a.maxAge,
         });
 
-  const config = { version: a.version, directory: a.directory, origin: a.origin, default_csp: a.csp, default_index: "index.html", fallbacks: ["/index.html"], wasm: [], extra_csp: {} };
+  const config = {
+    version: a.version,
+    directory: a.directory,
+    origin: a.origin,
+    ...(a.source ? { source: a.source } : {}),
+    ...(a.artifact ? { artifact: a.artifact } : {}),
+    default_csp: a.csp,
+    default_index: "index.html",
+    fallbacks: ["/index.html"],
+    wasm: [],
+    extra_csp: {},
+  };
   const files: Array<[string, string]> = [
     ["webcat.config.json", JSON.stringify(config, null, 2) + "\n"],
     ...(a.type === "sigsum" ? [["trust_policy", policyText] as [string, string]] : []),
