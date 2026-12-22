@@ -75,37 +75,66 @@ the same one used by GitHub and public container registries.
 > [!WARNING]
 > Sigstore support is still a work in progress. Claim-based enrollment constraints are supported.
 
-Enroll once, naming the workflow that will sign (the identity is the workflow file at the
-branch that runs it):
+Enroll once, naming the workflow that will sign. The identity is the workflow file and the git
+ref it runs for; a leading `^` makes it a prefix, so one enrollment covers every tag:
 
 ```sh
 webcat init --type sigstore \
   --origin https://example.org \
-  --identity https://github.com/acme/repo/.github/workflows/release.yml@refs/heads/main \
+  --source https://github.com/acme/repo \
+  --identity '^https://github.com/acme/repo/.github/workflows/release.yml@refs/tags/' \
   --issuer https://token.actions.githubusercontent.com
 ```
 
-Then have that workflow call the CLI directly. The `id-token` permission is what lets the job
-obtain a Sigstore certificate for its identity:
+`init` also asks where each release archive will live (`artifact`); for a GitHub `source` it
+suggests the release assets. Then a pushed tag is a release. This workflow is the one
+tested against a live repository: it builds the site, signs with the job's own identity,
+publishes the archive to the GitHub release and deploys the site with `.well-known/webcat/` to
+GitHub Pages. Adapt the last two steps to your host.
 
 ```yaml
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write   # the release asset
+  id-token: write   # the Sigstore identity
+  pages: write      # the deploy
 jobs:
   release:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm ci && npm run build                      # produces dist/
+      - name: The tag is the version in webcat.config.json
+        run: test "$(node -p 'require("./webcat.config.json").version')" = "$GITHUB_REF_NAME"
+      - run: npm ci && npm run build                     # produces dist/, the `directory` in the config
       - run: npm install -g @freedomofpress/webcat-cli
-      - run: webcat release --type sigstore                 # generate, sign, bundle; directory and origin from webcat.config.json
-      - run: cp -R .well-known dist/
-      # deploy dist/ as usual, and upload the release archive where `artifact` points if the config sets it
+      - run: webcat release --type sigstore              # generate, sign, bundle, inherit the history, write the archive
+      - name: Publish the archive where `artifact` resolves
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "site-$GITHUB_REF_NAME.tgz" --title "$GITHUB_REF_NAME" --notes ""
+      - run: cp -r .well-known dist/                     # the web root carries the history
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+  deploy:
+    needs: release
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/deploy-pages@v4
 ```
+
+Two settings on the repository: Pages with source "GitHub Actions", and a deployment tag rule
+`v*` on the `github-pages` environment, which by default only lets the default branch deploy.
+The version check at the top is the operator's guard: `release` signs whatever `version` the
+config says.
 
 `manifest sign` checks the enrollment before requesting a certificate and fails the job with
 exit 2 if the enrollment's pinned trusted root can no longer verify new signatures. When that
@@ -546,8 +575,8 @@ or a JSON equivalent) matching the schema below:
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `source` | string | Optional. Git repository URL the site is built from; `version` should be a tag there. Auditors rebuild from it. |
-| `artifact` | string | Optional. Release archive URL template containing `${version}`; `release` writes the archive, auditors and the next release fetch it. |
+| `source` | string | Optional. Git repository URL the site is built from; `version` should be a tag there. Auditors rebuild from it. `init` asks for it. |
+| `artifact` | string | Optional. Release archive URL template containing `${version}`; `release` writes the archive, auditors and the next release fetch it. `init` asks for it and suggests the GitHub release assets of `source`. Without it a site publishes fine but carries no history across releases. |
 | `directory` | string | Optional. Where the build writes the site; `release` and `bundle create` read it. |
 | `origin` | string | Optional. The site's https origin; `release` inherits the history from the archive of the release it serves. |
 | `clean_urls` | boolean | Optional. The host serves `/page.html` at `/page` too (Vercel, Netlify, Cloudflare Pages): both are listed. |

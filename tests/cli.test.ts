@@ -559,9 +559,11 @@ describe("init", () => {
   it("writes a config, a policy and a valid enrollment from flags alone", async () => {
     const { runInit, CSP_PRESETS } = await import("../src/init");
     const dir = await mkdtemp(path.join(tmpdir(), "webcat-init-"));
-    await runInit({ dir, origin: "https://example.org", signer: ["aa".repeat(32)] });
+    await runInit({ dir, origin: "https://example.org", signer: ["aa".repeat(32)], source: "https://github.com/acme/site" });
     const config = JSON.parse(await readFile(path.join(dir, "webcat.config.json"), "utf8"));
     expect(config.app).toBeUndefined();
+    // A GitHub source suggests its release assets as the archive location; without a terminal the suggestion is taken.
+    expect(config.artifact).toBe("https://github.com/acme/site/releases/download/${version}/site-${version}.tgz");
     expect(config.default_csp).toBe(CSP_PRESETS.static.csp);
     const enrollment = await loadEnrollment(path.join(dir, ".well-known/webcat/enrollment.json"));
     expect(enrollment.type).toBe("sigsum");
