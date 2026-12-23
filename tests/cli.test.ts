@@ -744,6 +744,14 @@ describe("history", () => {
     const written2 = await publishBundle(dir, changed, document);
     expect(written2.map((f) => path.basename(f))).toContain("bundle-prev.json");
     expect(await checkHistory(dir)).toEqual([]);
+    // A bundle.json taken from the site has no hash-named files yet; they are written when it is replaced.
+    const taken = path.join(repo, "taken");
+    await mkdir(taken, { recursive: true });
+    await writeFile(path.join(taken, "bundle.json"), JSON.stringify(bundle, null, 2) + "\n");
+    await publishEnrollment(taken, changed);
+    const written3 = await publishBundle(taken, changed, document);
+    expect(written3.map((f) => path.basename(f))).toEqual(expect.arrayContaining([enrollmentFileName(enrollment), manifestFileName(enrollment, document), "bundle-prev.json"]));
+    expect(await checkHistory(taken)).toEqual([]);
     // A record whose CSP the current extension would reject is still history: parsed as a record, refused as new work.
     const framed = { manifest: { ...document.manifest, default_csp: "default-src 'none'; script-src 'self'; frame-src https://other.example" }, signatures: document.signatures };
     const { parseManifestDocumentObject } = await import("../src/manifest");
@@ -794,7 +802,7 @@ describe("history", () => {
     const enrollment = parseEnrollmentObject(bundle.enrollment, { legacy: true });
     const content = "<h1>release 1</h1>";
     const files = { "/index.html": toBase64Url(createHash("sha256").update(content).digest()) };
-    const document = { manifest: { ...bundle.manifest, files, artifact: `${base}/site-\${version}.tgz` }, signatures: bundle.signatures };
+    const document = { manifest: { ...bundle.manifest, files, fallback_hashes: [files["/index.html"]], artifact: `${base}/site-\${version}.tgz` }, signatures: bundle.signatures };
     // Release 1 as deployed: the web root with the well-known directory inside, archived the way release does.
     const repo = await mkdtemp(path.join(tmpdir(), "webcat-prev-"));
     const site = path.join(repo, "dist");
@@ -802,7 +810,7 @@ describe("history", () => {
     await writeFile(path.join(site, "index.html"), content);
     const wellKnown = path.join(repo, ".well-known/webcat");
     await publishEnrollment(wellKnown, enrollment);
-    await publishBundle(wellKnown, enrollment, document);
+    await publishBundle(wellKnown, enrollment, document, site);
     await archiveRelease(path.join(archives, "site-1.0.0.tgz"), site, wellKnown);
     expect(execFileSync("tar", ["-tzf", path.join(archives, "site-1.0.0.tgz")], { encoding: "utf8" })).toMatch(/^\.\/index\.html$/m);
     expect(execFileSync("tar", ["-tzf", path.join(archives, "site-1.0.0.tgz")], { encoding: "utf8" })).toMatch(/^\.well-known\/webcat\/bundle\.json$/m);
@@ -812,11 +820,11 @@ describe("history", () => {
     await mkdir(path.join(archives, ".well-known"));
     execFileSync("cp", ["-R", wellKnown, path.join(archives, ".well-known/webcat")]);
     try {
-      expect(await servedRelease(base)).toEqual({ version: "1.0.0", archiveUrl: `${base}/site-1.0.0.tgz` });
+      expect(await servedRelease(base)).toMatchObject({ version: "1.0.0", archiveUrl: `${base}/site-1.0.0.tgz` });
       expect(await servedRelease(`${base}/nowhere/`)).toBeNull();
       const next = path.join(await mkdtemp(path.join(tmpdir(), "webcat-next-")), ".well-known/webcat");
       const written = await inheritHistory(next, (await servedRelease(base))!.archiveUrl!);
-      expect(written.map((f) => path.basename(f)).sort()).toEqual([enrollmentFileName(enrollment), manifestFileName(enrollment, document), "bundle.json", "enrollment.json"].sort());
+      expect(written.map((f) => path.basename(f)).sort()).toEqual([enrollmentFileName(enrollment), manifestFileName(enrollment, document), files["/index.html"], "bundle.json", "enrollment.json"].sort());
       expect(await checkHistory(next)).toEqual([]);
       // Inheriting again only refreshes the pointer; hash-named files are already there.
       expect((await inheritHistory(next, `${base}/site-1.0.0.tgz`)).map((f) => path.basename(f))).toEqual(["bundle.json"]);
@@ -839,6 +847,16 @@ describe("history", () => {
       expect((await inheritHistory(bare, `${base}/site-1.0.0.tgz`)).map((f) => path.basename(f))).not.toContain("enrollment.json");
       expect(await readFile(path.join(bare, "enrollment.json"), "utf8")).toBe("{\"own\":true}\n");
       expect(await takeServedEnrollment(bare, `${base}/nowhere`)).toBe(false); // nothing served: nothing taken
+      // The served bundle, when there is no archive to inherit: taken once, only if it verifies, never over the tree's own.
+      const { takeServedBundle } = await import("../src/history");
+      const fresh = path.join(await mkdtemp(path.join(tmpdir(), "webcat-fresh-")), ".well-known/webcat");
+      const served = (await servedRelease(base))!;
+      verify.mockResolvedValueOnce(new WebcatError(WebcatErrorCode.Manifest.VERIFY_FAILED));
+      expect(await takeServedBundle(fresh, base, served)).toBe(false);
+      expect(await takeServedBundle(fresh, base, served)).toBe(true);
+      expect(await readFile(path.join(fresh, "bundle.json"), "utf8")).toBe(await readFile(path.join(wellKnown, "bundle.json"), "utf8"));
+      expect(await readFile(path.join(fresh, "hashes", files["/index.html"]), "utf8")).toBe(content); // the fallback it lists, from the site
+      expect(await takeServedBundle(fresh, base, served)).toBe(false);
       // An archive whose files do not match the manifest it ships is refused; so are a missing one and one with a symlink.
       await expect(inheritHistory(next, `${base}/bad.tgz`)).rejects.toThrow(/does not hash as the manifest/);
       await expect(inheritHistory(next, `${base}/missing.tgz`)).rejects.toThrow(/HTTP 404/);

@@ -94,10 +94,18 @@ export async function publishBundle(dir: string, enrollment: Enrollment, documen
   written.push(...(await publishEnrollment(dir, enrollment)));
   const current = path.join(dir, "bundle.json");
   const previous = await readFile(current, "utf8").catch(() => null);
-  if (previous !== null && enrollmentHash(parseEnrollmentObject(JSON.parse(previous).enrollment, { legacy: true })) !== enrollmentHash(enrollment)) {
-    await rename(current, path.join(dir, "bundle-prev.json"));
-    written.push(path.join(dir, "bundle-prev.json"));
-    log(`Enrollment changed: previous bundle kept as bundle-prev.json until the chain promotes ${enrollmentHash(enrollment)}`);
+  if (previous !== null) {
+    // The bundle being replaced is history too: one taken from the site has no hash-named files yet.
+    const raw = JSON.parse(previous);
+    const prior = parseBundleObject(raw, current, RECORD);
+    if (await writeOnce(dir, enrollmentFileName(prior.enrollment), pretty(prior.enrollment))) written.push(path.join(dir, enrollmentFileName(prior.enrollment)));
+    const priorName = manifestFileName(prior.enrollment, prior.manifest);
+    if (await writeOnce(dir, priorName, pretty({ manifest: raw.manifest, signatures: raw.signatures }))) written.push(path.join(dir, priorName));
+    if (enrollmentHash(prior.enrollment) !== enrollmentHash(enrollment)) {
+      await rename(current, path.join(dir, "bundle-prev.json"));
+      written.push(path.join(dir, "bundle-prev.json"));
+      log(`Enrollment changed: previous bundle kept as bundle-prev.json until the chain promotes ${enrollmentHash(enrollment)}`);
+    }
   }
   written.push(...(await writePointer(dir, "bundle.json", pretty({ enrollment, manifest: document.manifest, signatures: document.signatures }))));
   return written;
@@ -126,20 +134,44 @@ export async function takeServedEnrollment(dir: string, origin: string): Promise
 
 // The release the site serves, from its bundle: the version and, when the manifest declares artifact, the archive
 // URL for it. That archive carries the well-known directory of its time, which the next release inherits.
-export async function servedRelease(origin: string): Promise<{ version: string; archiveUrl: string | null } | null> {
+export type ServedRelease = { version: string; archiveUrl: string | null; bundle: BundleDocument; text: string };
+export async function servedRelease(origin: string): Promise<ServedRelease | null> {
   const url = `${origin.replace(/\/+$/, "")}/${WELL_KNOWN_DIR}/bundle.json`;
   const response = await fetch(url).catch((err) => {
     throw external(`failed to fetch ${url}: ${causeOf(err)}`);
   });
   if (!response.ok) return null;
+  const text = await response.text();
   let bundle: BundleDocument;
   try {
-    bundle = parseBundleObject(JSON.parse(await response.text()), url, RECORD);
+    bundle = parseBundleObject(JSON.parse(text), url, RECORD);
   } catch {
     return null; // a catch-all page
   }
   const { version, artifact } = bundle.manifest.manifest;
-  return { version: String(version), archiveUrl: artifact ? artifact.replace(/\$\{version\}/g, String(version)) : null };
+  return { version: String(version), archiveUrl: artifact ? artifact.replace(/\$\{version\}/g, String(version)) : null, bundle, text };
+}
+
+// A site with no archive to inherit still serves a bundle, and the history starts there: taken as bundle.json with
+// the fallbacks it lists, it becomes bundle-prev.json when the enrollment changes, so clients whose list still names
+// the old enrollment keep verifying through the chain's cool-down. Only a bundle the extension would accept, expired
+// or not, and never over the working tree's own.
+export async function takeServedBundle(dir: string, origin: string, served: ServedRelease): Promise<boolean> {
+  const pointer = path.join(dir, "bundle.json");
+  if ((await readFile(pointer, "utf8").catch(() => null)) !== null) return false;
+  const result = await verifyBundle(served.bundle);
+  if (result instanceof WebcatError && result.code !== WebcatErrorCode.Manifest.EXPIRED) {
+    log(`Warning: the served bundle does not verify under its own enrollment (${describeWebcatError(result)}); not taken as bundle-prev.json`);
+    return false;
+  }
+  for (const hash of served.bundle.manifest.manifest.fallback_hashes ?? []) {
+    const url = `${origin.replace(/\/+$/, "")}/${WELL_KNOWN_DIR}/${HASHES_DIR}/${hash}`;
+    const body = Buffer.from(await (await fetchOk(url)).arrayBuffer());
+    if (toBase64Url(sha256(body)) !== hash) throw invalid(`${url} does not hash to its name`);
+    await writeOnce(path.join(dir, HASHES_DIR), hash, body);
+  }
+  await writeFile(pointer, served.text);
+  return true;
 }
 
 // bundle-prev.json serves clients that still hold the old enrollment: the chain's cool-down, then everyone whose list
