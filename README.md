@@ -283,7 +283,8 @@ nothing to run on purpose: the commands a release already goes through migrate a
    policy that can frame another origin.
 3. Run `webcat release` (or generate, sign and bundle as before), then deploy and run
    `webcat enrollment submit <domain>`: the enrollment hash changed, and the chain must record it.
-   The first release starts the history: a site made by the old CLI serves no archive to inherit.
+   The first release starts the history with the bundle the site serves: taken as `bundle.json`, it
+   becomes `bundle-prev.json`, which keeps the site verifying until the chain records the new hash.
 
 - `manifest generate` writes schema 1 from the same `webcat.config.json`; `manifest sign`
   migrates an unsigned schema 0 manifest before signing. Either verifies under the existing
@@ -493,8 +494,10 @@ in it against the manifest it ships and every hash-named file against its name, 
 copies the directory in and adds the new release on top. Each release thereby proves the served
 one was what it claimed before building on it, and a single archive carries the whole history. A
 missing or mismatching archive stops the release; `--no-history` overrides, and loses everything
-before this release for every later one. A site serving no release, or one without `artifact`,
-starts the history. `history inherit <archive-url or origin>` does the same step on its own.
+before this release for every later one. A site serving no release starts the history; one serving
+a release without `artifact` starts it with that release's bundle, taken from the site as `bundle.json`
+so that it becomes `bundle-prev.json` when the enrollment changes. `history inherit <archive-url or
+origin>` does the inherit step on its own.
 
 `history check` verifies that every hash-named file hashes to its name, that the current pointers
 match them, and that every fallback the manifest lists is under `hashes/`; exit 1 otherwise:

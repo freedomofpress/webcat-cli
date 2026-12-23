@@ -8,7 +8,7 @@ import { Command, CommanderError, Option } from "commander";
 import { WebcatError, WebcatErrorCode } from "@freedomofpress/webcat/webcat/interfaces/errors";
 import { validateCSP } from "@freedomofpress/webcat/webcat/validators";
 import { type Enrollment, EnrollmentTypes, buildEnrollmentObject, canonicalizeEnrollment, loadEnrollment, migrateEnrollment } from "./enrollment.js";
-import { WELL_KNOWN_DIR, archiveRelease, checkHistory, dropExpiredPrevious, enrollmentFileName, inheritHistory, publishBundle, servedRelease, takeServedEnrollment, writeOnce } from "./history.js";
+import { WELL_KNOWN_DIR, archiveRelease, checkHistory, dropExpiredPrevious, enrollmentFileName, inheritHistory, publishBundle, servedRelease, takeServedBundle, takeServedEnrollment, writeOnce } from "./history.js";
 import {
   ManifestDocument,
   buildManifest,
@@ -704,6 +704,8 @@ program
         log(`Inherited ${inherited.length} history file${inherited.length === 1 ? "" : "s"} from release ${served.version} (${served.archiveUrl})`);
       } else {
         log(`${config.origin ? `${config.origin} serves ${served ? "a release without an archive" : "no release"}` : "No origin in the config"}: this release starts the history`);
+        // The served bundle opens it: kept as bundle-prev.json when this release changes the enrollment.
+        if (served && config.origin && (await takeServedBundle(WELL_KNOWN_DIR, config.origin, served))) log(`Took ${WELL_KNOWN_DIR}/bundle.json from ${config.origin}: the first record of the history`);
       }
     }
     if (await dropExpiredPrevious(WELL_KNOWN_DIR)) log(`removed ${WELL_KNOWN_DIR}/bundle-prev.json: expired, no client can accept it any more`);
