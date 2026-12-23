@@ -474,7 +474,7 @@ into it and never rewrites a hash-named file:
 |------|-----------|
 | `enrollment.json`, `enrollment.<hash>.json` | `init`, `enrollment create -o`; `release` takes `enrollment.json` from the site when the working tree has none |
 | `bundle.json`, `manifest.sigsum.<checksum>.json` or `manifest.sigstore.<hash>.json` | `bundle create` |
-| `bundle-prev.json` | `bundle create`, when the enrollment changed since the previous bundle; `release` removes it once it has expired, when no client can accept it any more |
+| `bundle-prev.json` | `bundle create`, when the enrollment changed since the previous bundle: the new manifest under the previous enrollment when its signatures satisfy it, otherwise the previous bundle as it was; `release` removes it once it has expired, when no client can accept it any more |
 | `hashes/<hash>` | `bundle create`, one per `fallback_hashes` entry, copied from the built site (`-d`, or `directory` in the config) |
 
 `release` does a whole release in one step: `manifest generate`, `manifest sign` (once per `-k`
