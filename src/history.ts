@@ -102,9 +102,19 @@ export async function publishBundle(dir: string, enrollment: Enrollment, documen
     const priorName = manifestFileName(prior.enrollment, prior.manifest);
     if (await writeOnce(dir, priorName, pretty({ manifest: raw.manifest, signatures: raw.signatures }))) written.push(path.join(dir, priorName));
     if (enrollmentHash(prior.enrollment) !== enrollmentHash(enrollment)) {
-      await rename(current, path.join(dir, "bundle-prev.json"));
+      // Clients whose list still names the previous enrollment read bundle-prev.json. This release's manifest under
+      // that enrollment describes the files deployed with it, so it goes there whenever its signatures satisfy that
+      // enrollment (the same signers under a refreshed root or schema); otherwise the previous bundle stays as it was.
+      const carried = !((await verifyBundle({ enrollment: prior.enrollment, manifest: document })) instanceof WebcatError);
+      if (carried) {
+        const name = manifestFileName(prior.enrollment, document);
+        if (await writeOnce(dir, name, pretty({ manifest: document.manifest, signatures: document.signatures }))) written.push(path.join(dir, name));
+        await writeFile(path.join(dir, "bundle-prev.json"), pretty({ enrollment: prior.enrollment, manifest: document.manifest, signatures: document.signatures }));
+      } else {
+        await rename(current, path.join(dir, "bundle-prev.json"));
+      }
       written.push(path.join(dir, "bundle-prev.json"));
-      log(`Enrollment changed: previous bundle kept as bundle-prev.json until the chain promotes ${enrollmentHash(enrollment)}`);
+      log(`Enrollment changed: bundle-prev.json ${carried ? "serves this release under the previous enrollment" : "keeps the previous bundle"} until the chain promotes ${enrollmentHash(enrollment)}`);
     }
   }
   written.push(...(await writePointer(dir, "bundle.json", pretty({ enrollment, manifest: document.manifest, signatures: document.signatures }))));

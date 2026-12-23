@@ -738,19 +738,26 @@ describe("history", () => {
     await rm(path.join(dir, "hashes"), { recursive: true, force: true });
     await publishBundle(dir, enrollment, document);
     expect(await writeOnce(dir, enrollmentFileName(enrollment), "different\n").catch((e) => e.message)).toContain("must not change");
-    // A new enrollment: the old bundle becomes bundle-prev.json; the old hash files stay.
+    // A new enrollment the same signatures satisfy: bundle-prev.json carries this release under the old one.
+    const { verifyBundle: verify } = await import("../src/bundle");
     const changed = { ...enrollment, max_age: enrollment.max_age - 1 };
     await publishEnrollment(dir, changed);
+    vi.mocked(verify).mockResolvedValueOnce(2_000_000_000);
     const written2 = await publishBundle(dir, changed, document);
     expect(written2.map((f) => path.basename(f))).toContain("bundle-prev.json");
+    expect(JSON.parse(await readFile(path.join(dir, "bundle-prev.json"), "utf8"))).toEqual(JSON.parse(JSON.stringify({ enrollment, manifest: document.manifest, signatures: document.signatures })));
     expect(await checkHistory(dir)).toEqual([]);
-    // A bundle.json taken from the site has no hash-named files yet; they are written when it is replaced.
+    // A bundle.json taken from the site has no hash-named files yet; they are written when it is replaced. When the
+    // new signatures do not satisfy its enrollment, it stays as it was.
+    const { WebcatError: Err, WebcatErrorCode: Code } = await import("@freedomofpress/webcat/webcat/interfaces/errors");
     const taken = path.join(repo, "taken");
     await mkdir(taken, { recursive: true });
     await writeFile(path.join(taken, "bundle.json"), JSON.stringify(bundle, null, 2) + "\n");
     await publishEnrollment(taken, changed);
+    vi.mocked(verify).mockResolvedValueOnce(new Err(Code.Manifest.VERIFY_FAILED));
     const written3 = await publishBundle(taken, changed, document);
     expect(written3.map((f) => path.basename(f))).toEqual(expect.arrayContaining([enrollmentFileName(enrollment), manifestFileName(enrollment, document), "bundle-prev.json"]));
+    expect(JSON.parse(await readFile(path.join(taken, "bundle-prev.json"), "utf8"))).toEqual(bundle);
     expect(await checkHistory(taken)).toEqual([]);
     // A record whose CSP the current extension would reject is still history: parsed as a record, refused as new work.
     const framed = { manifest: { ...document.manifest, default_csp: "default-src 'none'; script-src 'self'; frame-src https://other.example" }, signatures: document.signatures };
