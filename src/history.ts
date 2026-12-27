@@ -105,7 +105,11 @@ export async function publishBundle(dir: string, enrollment: Enrollment, documen
       // Clients whose list still names the previous enrollment read bundle-prev.json. This release's manifest under
       // that enrollment describes the files deployed with it, so it goes there whenever its signatures satisfy that
       // enrollment (the same signers under a refreshed root or schema); otherwise the previous bundle stays as it was.
-      const carried = !((await verifyBundle({ enrollment: prior.enrollment, manifest: document })) instanceof WebcatError);
+      // A manifest signed for another type than the previous enrollment's (Sigsum to Sigstore) cannot be carried.
+      const carried = await verifyBundle({ enrollment: prior.enrollment, manifest: document }).then(
+        (result) => !(result instanceof WebcatError),
+        () => false,
+      );
       if (carried) {
         const name = manifestFileName(prior.enrollment, document);
         if (await writeOnce(dir, name, pretty({ manifest: document.manifest, signatures: document.signatures }))) written.push(path.join(dir, name));

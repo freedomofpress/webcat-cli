@@ -849,6 +849,12 @@ describe("history", () => {
       expect(published.map((f) => path.basename(f))).toEqual(expect.arrayContaining(["enrollment.json", "bundle-prev.json", "bundle.json"]));
       expect(JSON.parse(await readFile(path.join(next, "enrollment.json"), "utf8")).enrollment_schema).toBe(1);
       expect(await checkHistory(next)).toEqual([]);
+      // A previous enrollment of another type refuses the new signatures outright: bundle-prev keeps the bundle as it was.
+      const before = await readFile(path.join(next, "bundle.json"), "utf8");
+      verify.mockRejectedValueOnce(new Error("manifest.signatures contains sigsum proofs but enrollment.type is sigstore"));
+      await publishBundle(next, { ...migrateEnrollment(enrollment), max_age: 86400 }, document);
+      expect(await readFile(path.join(next, "bundle-prev.json"), "utf8")).toBe(before);
+      expect(await checkHistory(next)).toEqual([]);
       // The enrollment pointer: the site's when the working tree has none, the working tree's own otherwise.
       const bare = path.join(await mkdtemp(path.join(tmpdir(), "webcat-bare-")), ".well-known/webcat");
       expect(await takeServedEnrollment(bare, base)).toBe(true);
