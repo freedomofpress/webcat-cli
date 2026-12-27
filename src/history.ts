@@ -186,12 +186,20 @@ export async function takeServedBundle(dir: string, origin: string, served: Serv
 
 // bundle-prev.json serves clients that still hold the old enrollment: the chain's cool-down, then everyone whose list
 // has not caught up. Once it has expired no client can accept it, so only then is it removed; its hash-named files
-// stay in the history.
+// stay in the history. One the extension no longer reads at all (an enrollment before claims) goes the same way.
 export async function dropExpiredPrevious(dir: string): Promise<boolean> {
   const previous = path.join(dir, "bundle-prev.json");
   const text = await readFile(previous, "utf8").catch(() => null);
   if (text === null) return false;
-  const result = await verifyBundle(parseBundleObject(JSON.parse(text), previous, RECORD));
+  let bundle: BundleDocument;
+  try {
+    bundle = parseBundleObject(JSON.parse(text), previous, RECORD);
+  } catch (err) {
+    log(`${previous} is not a bundle the extension reads (${causeOf(err)})`);
+    await rm(previous);
+    return true;
+  }
+  const result = await verifyBundle(bundle);
   if (!(result instanceof WebcatError && result.code === WebcatErrorCode.Manifest.EXPIRED)) return false;
   await rm(previous);
   return true;

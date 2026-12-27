@@ -708,7 +708,7 @@ program
         if (served && config.origin && (await takeServedBundle(WELL_KNOWN_DIR, config.origin, served))) log(`Took ${WELL_KNOWN_DIR}/bundle.json from ${config.origin}: the first record of the history`);
       }
     }
-    if (await dropExpiredPrevious(WELL_KNOWN_DIR)) log(`removed ${WELL_KNOWN_DIR}/bundle-prev.json: expired, no client can accept it any more`);
+    if (await dropExpiredPrevious(WELL_KNOWN_DIR)) log(`removed ${WELL_KNOWN_DIR}/bundle-prev.json: no client can accept it any more`);
     const work = await mkdtemp(path.join(tmpdir(), "webcat-release-"));
     const unsigned = path.join(work, "manifest.json");
     const signed = path.join(work, "manifest.signed.json");

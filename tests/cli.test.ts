@@ -776,6 +776,10 @@ describe("history", () => {
     expect(await dropExpiredPrevious(dir)).toBe(true);
     expect(await readFile(path.join(dir, "bundle-prev.json"), "utf8").catch(() => "gone")).toBe("gone");
     expect(await dropExpiredPrevious(dir)).toBe(false);
+    // A previous bundle from before enrollments carried claims: no extension reads it, so it goes too.
+    await writeFile(path.join(dir, "bundle-prev.json"), JSON.stringify({ enrollment: { type: "sigstore", trusted_root: {}, identity: "x", issuer: "y", max_age: 1 }, manifest: document.manifest, signatures: document.signatures }));
+    expect(await dropExpiredPrevious(dir)).toBe(true);
+    expect(await readFile(path.join(dir, "bundle-prev.json"), "utf8").catch(() => "gone")).toBe("gone");
     expect(await checkHistory(dir)).toEqual([]);
     // An edited hash-named file no longer hashes to its name; a deleted one leaves a pointer with nothing behind it.
     await writeFile(path.join(dir, enrollmentFileName(enrollment)), JSON.stringify({ ...enrollment, max_age: 5 }));
